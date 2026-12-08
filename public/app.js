@@ -18,7 +18,7 @@ let voixChoisie = null;
 const TEXTES = {
   off:       () => ['Jarvis est en pause', 'Appuie sur « Activer Jarvis »'],
   veille:    () => cfg.reveilVocal
-    ? [`Dis « ${majuscule(cfg.phraseReveil)} »`, 'Jarvis attend que tu l\'appelles']
+    ? [`Dis « ${reveil.actif ? 'Hey Jarvis' : majuscule(cfg.phraseReveil)} »`, 'Jarvis attend que tu l\'appelles']
     : ['Jarvis est prêt', 'Appuie sur « Parler à Jarvis »'],
   ecoute:    () => [cfg.nom ? `Je t'écoute, ${cfg.nom}…` : 'Je t\'écoute…', 'Qu\'est-ce que je peux faire pour toi ?'],
   reflexion: () => ['Je réfléchis…', ''],
@@ -451,7 +451,7 @@ function creerReco() {
     if (!final.trim() && !interim.trim()) return;
     const entendu = (final + ' ' + interim).trim();
     if ((etat === 'ecoute' || etat === 'reflexion') && !(performance.now() - finParoleT < 3000 && estEcho(entendu))) {
-      silenceJusqua = performance.now() + pauseMs();
+      silenceJusqua = performance.now() + pausePour(entendu);
     }
     traiterParole(final.trim(), interim.trim());
   };
@@ -467,8 +467,76 @@ function arreterReco() {
 }
 // Le micro écoute tout le temps une fois Jarvis activé (même quand il réfléchit ou parle)
 function ecouteSelonEtat() {
-  if (etat === 'off' || etat === 'muet' || modeWhisper || (etat === 'veille' && !cfg.reveilVocal)) arreterReco();
+  // En veille avec « Hey Jarvis », c'est le détecteur sur l'ordi qui écoute (rien ne part sur Internet)
+  if (etat === 'off' || etat === 'muet' || modeWhisper || (etat === 'veille' && (!cfg.reveilVocal || reveil.actif))) arreterReco();
   else { recoDoitTourner = true; demarrerReco(); }
+  majReveil();
+}
+
+// ---------------------------------------------------------------
+// « Hey Jarvis » : détecteur de mot de réveil sur l'ordinateur (openWakeWord, voir reveil.js)
+// ---------------------------------------------------------------
+const reveil = { actif: false, chargement: null, detecteur: null, ctx: null, noeud: null, file: [], occupe: false, dernier: 0, tampon: [] };
+async function chargerReveil() {
+  if (reveil.chargement) return reveil.chargement;
+  reveil.chargement = (async () => {
+    try {
+      if (!window.ort || !window.DetecteurReveil) throw new Error('modules absents');
+      ort.env.wasm.wasmPaths = '/vad/';
+      ort.env.wasm.numThreads = 1;
+      const d = new DetecteurReveil(ort);
+      await d.charger({ mel: '/reveil/melspectrogram.onnx', empreinte: '/reveil/embedding_model.onnx', modele: '/reveil/hey_jarvis_v0.1.onnx' });
+      reveil.detecteur = d;
+      const flux = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: true, channelCount: 1 } });
+      reveil.ctx = new AudioContext({ sampleRate: 16000 });
+      await reveil.ctx.audioWorklet.addModule('/reveil-capture.js');
+      const source = reveil.ctx.createMediaStreamSource(flux);
+      reveil.noeud = new AudioWorkletNode(reveil.ctx, 'capture-reveil');
+      reveil.noeud.port.onmessage = (e) => recevoirSonReveil(e.data);
+      source.connect(reveil.noeud);
+      reveil.actif = true;
+      journal('reveil.pret', {});
+      return true;
+    } catch (e) {
+      journal('reveil.echec', { erreur: String(e && e.message || e) });
+      reveil.actif = false;
+      return false;
+    }
+  })();
+  return reveil.chargement;
+}
+function recevoirSonReveil(f32) {
+  if (!(etat === 'veille' && cfg.reveilVocal)) { reveil.tampon = []; return; }
+  for (let i = 0; i < f32.length; i++) reveil.tampon.push(f32[i]);
+  while (reveil.tampon.length >= 1280) {
+    const bloc = new Int16Array(1280);
+    for (let i = 0; i < 1280; i++) bloc[i] = Math.max(-32768, Math.min(32767, Math.round(reveil.tampon[i] * 32767)));
+    reveil.tampon.splice(0, 1280);
+    if (reveil.file.length < 8) reveil.file.push(bloc); // ordi trop lent : on saute des blocs plutôt que d'accumuler du retard
+  }
+  traiterFileReveil();
+}
+async function traiterFileReveil() {
+  if (reveil.occupe) return;
+  reveil.occupe = true;
+  try {
+    while (reveil.file.length) {
+      const score = await reveil.detecteur.bloc(reveil.file.shift());
+      if (score >= 0.5 && performance.now() - reveil.dernier > 2500 && etat === 'veille') {
+        reveil.dernier = performance.now();
+        reveil.file = [];
+        journal('reveil', { score: +score.toFixed(3) });
+        ouvrirConversation();
+      }
+    }
+  } catch (e) { journal('reveil.erreur', { erreur: String(e && e.message || e) }); }
+  reveil.occupe = false;
+}
+function majReveil() {
+  if (!reveil.ctx) return;
+  const ecoute = etat === 'veille' && cfg.reveilVocal && reveil.actif;
+  if (ecoute && reveil.ctx.state === 'suspended') reveil.ctx.resume().catch(() => {});
+  if (!ecoute && reveil.ctx.state === 'running') reveil.ctx.suspend().catch(() => {});
 }
 
 const nbMots = (t) => normaliser(t).split(' ').filter(Boolean).length;
@@ -587,6 +655,18 @@ let tamponBase = ''; // début de phrase gardé quand il coupe Jarvis pendant la
 // Pause : Jarvis attend ce silence après le dernier mot avant de parler (on peut réfléchir en parlant)
 let silenceJusqua = 0;
 const pauseMs = () => Math.max(0.5, Math.min(8, Number(cfg && cfg.pauseSec) || 3)) * 1000;
+// Pause intelligente : plus longue si la phrase finit sur « et… », « pis… », « euh… » (il cherche ses mots),
+// plus courte si elle a l'air finie (question, « merci », phrase complète avec un point).
+const MOTS_SUSPENDUS = /\b(et|pis|puis|mais|ou|donc|euh+|heu+|hum+|genre|comme|le|la|les|l|un|une|des|du|de|d|à|a|au|aux|pour|avec|que|qui|quoi|si|sur|dans|parce|mon|ma|mes|ton|ta|son|sa|ce|cette|en|ben|faque|fait que|là)$/;
+function pausePour(texte) {
+  const base = pauseMs();
+  const brut = String(texte || '').trim();
+  const t = normaliser(brut);
+  if (!t) return base;
+  if (MOTS_SUSPENDUS.test(t)) return base * 1.6;
+  if (/[?.!]$/.test(brut) && nbMots(t) >= 3) return Math.max(1200, base * 0.6);
+  return base;
+}
 let speculation = null;          // question envoyée avant la fin de sa phrase : { texte, base }
 let minuterieAnticipation = null;
 
@@ -698,6 +778,7 @@ async function poserQuestion(texte, { anticipee = false } = {}) {
       direPhrase(ev.texte);
     } else if (ev.type === 'fin') {
       if (ev.affichage) majEcran(ev.affichage);
+      if (ev.cerveau === 'chatgpt') setTimeout(verifierCredits, 1500);
       const r = $('activite').querySelector('.requete');
       if (r && r.textContent.startsWith('✏️')) r.remove(); // le canvas est prêt
       if (ev.cerveau) {
@@ -1345,6 +1426,7 @@ async function activer() {
   if (!modeWhisper && !reco) creerReco();
   choisirVoix();
   preparerSortie();
+  if (cfg.reveilVocal) await chargerReveil();
   if (cfg.reveilVocal) changerEtat('veille');
   else ouvrirConversation();
 }
@@ -1437,6 +1519,7 @@ $('btnReglages').onclick = () => {
   f.elements.voix.value = cfg.voix || '';
   f.elements.reveilVocal.checked = !!cfg.reveilVocal;
   f.elements.dossiers.value = (cfg.dossiers || []).join('\n');
+  verifierCredits().then(() => { if ($('creditsReglages')) $('creditsReglages').textContent = texteCredits(); });
   $('voile').hidden = false;
 };
 $('btnAnnuler').onclick = () => ($('voile').hidden = true);
@@ -1494,6 +1577,7 @@ $('formReglages').onsubmit = async (e) => {
   $('nom').textContent = cfg.nom || '';
   choisirVoix();
   $('voile').hidden = true;
+  if (cfg.reveilVocal && etat !== 'off') await chargerReveil(); // « Hey Jarvis » activé dans les réglages
   changerEtat(etat); // rafraîchir les textes
 };
 
@@ -1686,3 +1770,34 @@ function boucle(tms) {
   };
   canal.postMessage({ nouvelle: moi });
 })();
+
+
+// ---------------------------------------------------------------
+// Crédits ChatGPT : pastille quand il en reste peu (et détail dans les Réglages)
+// ---------------------------------------------------------------
+let derniersCredits = null;
+async function verifierCredits() {
+  try {
+    const r = await (await fetch('/api/credits')).json();
+    if (!r.ok || !r.limites) return;
+    derniersCredits = r.limites;
+    const p = r.limites.primary || {};
+    const s = r.limites.secondary || {};
+    const pire = Math.max(Number(p.usedPercent) || 0, Number(s.usedPercent) || 0);
+    const el = $('creditsAlerte');
+    if (pire >= 75) {
+      const reset = (pire === (Number(p.usedPercent) || 0) ? p : s).resetsAt;
+      const quand = reset ? new Date(reset * 1000).toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' }) : '';
+      el.textContent = pire >= 100 ? `Plus de crédits ChatGPT${quand ? ' jusqu\'à ' + quand : ''}` : `Crédits ChatGPT : ${Math.round(pire)} % utilisés`;
+      el.hidden = false;
+    } else el.hidden = true;
+  } catch {}
+}
+function texteCredits() {
+  if (!derniersCredits) return 'Crédits ChatGPT : pas encore lus.';
+  const morceau = (b, nom) => b && b.usedPercent != null ? `${nom} : ${Math.round(b.usedPercent)} % utilisés` +
+    (b.resetsAt ? ` (repart à ${new Date(b.resetsAt * 1000).toLocaleString('fr-CA', { weekday: 'short', hour: '2-digit', minute: '2-digit' })})` : '') : '';
+  return [morceau(derniersCredits.primary, '5 heures'), morceau(derniersCredits.secondary, 'semaine')].filter(Boolean).join(' · ') || 'Crédits ChatGPT : inconnus.';
+}
+setTimeout(verifierCredits, 8000);
+setInterval(verifierCredits, 5 * 60 * 1000);

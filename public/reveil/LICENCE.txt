@@ -1,0 +1,4 @@
+Modèles « Hey Jarvis » : openWakeWord (David Scripka), https://github.com/dscripka/openWakeWord
+- melspectrogram.onnx, embedding_model.onnx : licence Apache 2.0
+- hey_jarvis_v0.1.onnx : licence Creative Commons BY-NC-SA 4.0 (usage non commercial)
+Utilisés ici pour un usage personnel et familial, non commercial.

@@ -23,7 +23,10 @@ function essai(mode) {
     args.push('-');
     let sortie = '', p;
     const debut = Date.now();
-    try { p = spawn('codex', args, { cwd: WS, shell: IS_WIN }); }
+    // Windows : le vrai programme (node …\codex.js) plutôt que cmd.exe, si on le trouve
+    const js = path.join(process.env.APPDATA || '', 'npm', 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+    const direct = IS_WIN && fs.existsSync(js);
+    try { p = direct ? spawn(process.execPath, [js, ...args], { cwd: WS, windowsHide: true }) : spawn('codex', args, { cwd: WS, shell: IS_WIN, windowsHide: true }); }
     catch (e) { return resolve({ ecrit: false, repond: false, sortie: String(e) }); }
     const fin = setTimeout(() => {
       if (IS_WIN) spawn('taskkill', ['/pid', String(p.pid), '/T', '/F']); else p.kill();

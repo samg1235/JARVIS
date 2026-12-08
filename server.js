@@ -18,6 +18,36 @@ const CONVERSATIONS = path.join(WS, 'conversations'); // chaque conversation, en
 const MEMOIRE = path.join(WS, 'MEMOIRE.md');         // ce que Jarvis doit se rappeler d'une fois à l'autre
 const CONFIG_FILE = path.join(ROOT, 'config.json');
 const IS_WIN = process.platform === 'win32';
+// Windows : on lance le vrai programme (ex. node …\@openai\codex\bin\codex.js) au lieu de passer par cmd.exe.
+// Les arguments sont alors bien protégés (guillemets, espaces) et l'arrêt d'une réponse est net.
+// Si le programme n'est pas trouvé, on garde l'ancienne façon (cmd.exe).
+const commandesTrouvees = {};
+const PAQUETS_NPM = {
+  codex: ['@openai/codex/bin/codex.js'],
+  claude: ['@anthropic-ai/claude-code/cli.js', '@anthropic-ai/claude-code/bin/claude.exe'],
+};
+function commandeOutil(nom) {
+  if (!IS_WIN) return { cmd: nom, avant: [], shell: false };
+  if (commandesTrouvees[nom]) return commandesTrouvees[nom];
+  const racines = [path.join(process.env.APPDATA || '', 'npm', 'node_modules'), path.join(path.dirname(process.execPath), 'node_modules')];
+  for (const r of racines) {
+    for (const rel of PAQUETS_NPM[nom] || []) {
+      const f = path.join(r, rel);
+      if (fs.existsSync(f)) {
+        return (commandesTrouvees[nom] = f.endsWith('.js')
+          ? { cmd: process.execPath, avant: [f], shell: false }
+          : { cmd: f, avant: [], shell: false });
+      }
+    }
+  }
+  return (commandesTrouvees[nom] = { cmd: nom, avant: [], shell: true });
+}
+function lancerOutil(nom, args, options = {}) {
+  const c = commandeOutil(nom);
+  return spawn(c.cmd, [...c.avant, ...args], { windowsHide: true, ...options, shell: c.shell });
+}
+// Argument vide : cmd.exe le perd, sauf entre guillemets
+const argVide = (nom) => (commandeOutil(nom).shell ? '""' : '');
 // Sur Windows, les programmes npm passent par cmd.exe : il faut tuer tout l'arbre
 function tuerProc(p) {
   if (!p) return;
@@ -38,8 +68,8 @@ const lireMemoire = () => { try { return fs.readFileSync(MEMOIRE, 'utf8').trim()
 // =====================================================================
 const DEFAULT_CONFIG = {
   nom: '',                  // son prénom (Réglages)
-  phraseReveil: 'bonjour jarvis',
-  reveilVocal: false,       // false : on appuie sur un bouton pour parler (pas de « Bonjour Jarvis »)
+  phraseReveil: 'hey jarvis',      // (secours si le détecteur ne se charge pas)
+  reveilVocal: true,        // « Hey Jarvis » : détecté sur l'ordinateur (openWakeWord) ; false = seulement le bouton
   phraseFin: 'merci',
   langue: 'fr-CA',
   cerveau: 'auto-chatgpt',  // ordre pour le gros modèle : auto-chatgpt | auto-claude | chatgpt | claude
@@ -62,6 +92,7 @@ const DEFAULT_CONFIG = {
   modeleChatgptRapide: 'gpt-5.4-mini', // petit modèle ChatGPT pour les questions simples (beaucoup moins de crédits)
   reflexion: 'low',         // réflexion de Codex pour le gros modèle
   ville: '',                // ville pour la météo et les nouvelles locales (vide = Québec)
+  chatgptChaud: true,       // ChatGPT reste ouvert entre les questions (plus rapide) ; false = ancienne méthode
   sandboxWindows: 'normal'  // Windows : normal (bac à sable) | complet (si Codex n'arrive pas à écrire le canvas)
 };
 
@@ -84,7 +115,7 @@ function verifier(commande) {
   return new Promise((resolve) => {
     let out = '';
     let p;
-    try { p = spawn(commande, ['--version'], { shell: IS_WIN, windowsHide: true }); } catch { return resolve({ ok: false }); }
+    try { p = lancerOutil(commande, ['--version']); } catch { return resolve({ ok: false }); }
     p.stdout.on('data', (d) => (out += d));
     p.on('error', () => resolve({ ok: false }));
     p.on('close', (code) => resolve({ ok: code === 0, version: out.trim() }));
@@ -152,6 +183,7 @@ class Decoupeur {
     }
   }
   finir() { this.emettre(this.tampon); this.tampon = ''; }
+  vider() { this.tampon = ''; } // réponse abandonnée avant d'être dite : on repart de zéro
   emettre(p) {
     p = p.replace(/[*_#`>]+/g, '').replace(/^\s*[-•]\s+/, '').trim();
     if (/[a-z0-9À-ÿ]/i.test(p)) { this.premier = false; this.surPhrase(p); }
@@ -313,6 +345,7 @@ class FiltreActions {
     }
   }
   finir() { if (this.tampon) this.sortie(this.tampon); this.tampon = ''; this.finSortie(); }
+  vider() { this.tampon = ''; }
   attendre() { return Promise.all(this.promesses); }
 }
 
@@ -380,7 +413,7 @@ class ClaudeChaud {
   demarrer() {
     if (this.proc || claudeDispo === false) return;
     const cfg = lireConfig();
-    const vide = IS_WIN ? '""' : '';
+    const vide = argVide('claude');
     const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
       '--include-partial-messages', '--verbose', '--no-session-persistence',
       '--model', cfg.modeleClaudeRapide || 'haiku',
@@ -396,7 +429,7 @@ class ClaudeChaud {
     this.arretVoulu = false;
     this.debut = Date.now();
     let p;
-    try { p = spawn('claude', args, { cwd: WS, shell: IS_WIN, env: process.env, windowsHide: true }); } catch { return; }
+    try { p = lancerOutil('claude', args, { cwd: WS, env: process.env }); } catch { return; }
     this.proc = p;
     this.tampon = '';
     let erreurs = '';
@@ -488,7 +521,7 @@ function promptComplet(texte, cfg) {
 function lancer(commande, args, entree, demande, surSortie) {
   return new Promise((resolve) => {
     let stdout = '', stderr = '', fini = false, p;
-    try { p = spawn(commande, args, { cwd: WS, shell: IS_WIN, env: process.env, windowsHide: true }); }
+    try { p = lancerOutil(commande, args, { cwd: WS, env: process.env }); }
     catch { return resolve({ absent: true }); }
     processusEnCours.add(p);
     const tuer = () => tuerProc(p);
@@ -678,6 +711,178 @@ async function grosCodex(texte, demande, surTexte, effortForce, surOutil = () =>
 }
 
 // =====================================================================
+// ChatGPT « gardé chaud » : Codex app-server reste ouvert entre les questions.
+// Une conversation = un fil (le contexte n'est pas renvoyé à chaque fois : moins de crédits),
+// la réponse arrive mot à mot (Jarvis parle dès la 1re phrase).
+// Si quoi que ce soit cloche, on retombe sur « codex exec » (grosCodex).
+// =====================================================================
+class CodexChaud {
+  constructor() {
+    this.proc = null; this.pret = false; this.enPanne = false; this.demarrage = null;
+    this.id = 0; this.attente = new Map(); this.tampon = '';
+    this.fil = null; this.modeleDefaut = null; this.tourActif = null; this.limites = null;
+  }
+  demarrer() {
+    if (this.demarrage) return this.demarrage;
+    this.demarrage = new Promise((ok) => {
+      let p;
+      try { p = lancerOutil('codex', ['app-server'], { cwd: WS, env: process.env }); }
+      catch { this.enPanne = true; return ok(false); }
+      this.proc = p;
+      p.stdout.on('data', (d) => this.lire(d));
+      p.stderr.on('data', () => {}); // très bavard : ignoré
+      p.on('error', () => { this.enPanne = true; this.arrete(); ok(false); });
+      p.on('close', () => this.arrete());
+      this.appel('initialize', { clientInfo: { name: 'jarvis', title: 'Jarvis', version: VERSION_JARVIS }, capabilities: { experimentalApi: true } }, 8000)
+        .then((r) => {
+          if (!r || r.error) { this.enPanne = true; return ok(false); }
+          this.envoyer({ method: 'initialized', params: {} });
+          this.pret = true; ok(true);
+          this.lireLimites();
+        });
+    });
+    return this.demarrage;
+  }
+  arrete() {
+    this.pret = false; this.proc = null; this.demarrage = null; this.fil = null;
+    for (const f of this.attente.values()) f({ error: { message: 'arrêt' } });
+    this.attente.clear();
+    if (this.tourActif) { this.tourActif.fin({ ok: false, erreur: 'inconnue', detail: 'le moteur ChatGPT s\'est arrêté' }); }
+  }
+  envoyer(m) { try { this.proc.stdin.write(JSON.stringify(m) + '\n'); } catch {} }
+  appel(method, params, delai = 30000) {
+    return new Promise((ok) => {
+      if (!this.proc) return ok({ error: { message: 'pas démarré' } });
+      const id = ++this.id;
+      const minuterie = setTimeout(() => { this.attente.delete(id); ok({ error: { message: 'délai dépassé' } }); }, delai);
+      this.attente.set(id, (r) => { clearTimeout(minuterie); ok(r); });
+      this.envoyer(params === undefined ? { method, id } : { method, id, params });
+    });
+  }
+  lire(d) {
+    this.tampon += d;
+    let i;
+    while ((i = this.tampon.indexOf('\n')) >= 0) {
+      const ligne = this.tampon.slice(0, i).trim();
+      this.tampon = this.tampon.slice(i + 1);
+      let m;
+      try { m = JSON.parse(ligne); } catch { continue; }
+      if (m.id !== undefined && m.method) { this.requeteServeur(m); continue; }
+      if (m.id !== undefined) { const f = this.attente.get(m.id); if (f) { this.attente.delete(m.id); f(m); } continue; }
+      if (m.method === 'account/rateLimits/updated') { this.limites = (m.params && m.params.rateLimits) || this.limites; continue; }
+      if (this.tourActif) this.tourActif.notification(m);
+    }
+  }
+  // Le serveur demande une approbation : jamais (approvalPolicy « never ») — on refuse par sécurité
+  requeteServeur(m) {
+    if (/requestApproval|Approval$/.test(m.method)) return this.envoyer({ id: m.id, result: { decision: 'decline' } });
+    this.envoyer({ id: m.id, error: { code: -32601, message: 'non pris en charge par Jarvis' } });
+  }
+  async lireLimites() {
+    const r = await this.appel('account/rateLimits/read', undefined, 10000);
+    if (r && r.result) this.limites = r.result.rateLimits || this.limites;
+    return this.limites;
+  }
+  oublierFil() { this.fil = null; }
+  async nouveauFil(cfg) {
+    const plein = IS_WIN && (cfg.sandboxWindows === 'complet' || (PROFILS_CODEX[profilCodex] || {}).plein);
+    const config = { web_search: 'live' };
+    if (IS_WIN && !plein) config.windows = { sandbox: 'unelevated' };
+    const r = await this.appel('thread/start', {
+      cwd: WS, ephemeral: true, approvalPolicy: 'never',
+      sandbox: plein ? 'danger-full-access' : 'workspace-write', config,
+    });
+    if (!r || r.error || !r.result || !r.result.thread) return null;
+    this.modeleDefaut = r.result.model || this.modeleDefaut;
+    this.fil = { id: r.result.thread.id, tours: 0 };
+    return this.fil;
+  }
+  // Une question : renvoie { ok, texte } ou { ok:false, erreur, detail }
+  async tour(texte, demande, surTexte, surOutil, { petit = false, effort = 'low' } = {}) {
+    const cfg = lireConfig();
+    if (this.enPanne) return { ok: false, erreur: 'panne' };
+    if (!(await this.demarrer())) return { ok: false, erreur: 'panne' };
+    if (this.tourActif) await this.tourActif.interrompre();
+    if (!this.fil && !(await this.nouveauFil(cfg))) return { ok: false, erreur: 'panne' };
+    const fil = this.fil;
+    // 1re question du fil : tout le contexte (mémoire, conversation). Ensuite : juste le nouveau.
+    let entree = fil.tours === 0 ? promptComplet(texte, cfg)
+      : [contexteMaintenant(cfg), etatMinuteurs(), `${cfg.nom || 'Il'} dit maintenant (transcrit par micro, peut contenir des erreurs) : ${texte}`].filter(Boolean).join('\n');
+    if (petit) entree = 'Pour CETTE question, tu es le PETIT modèle de Jarvis (rapide, sans Internet). Si elle a besoin d\'Internet (nouvelles, météo, prix, horaires), ' +
+      'du canvas, de fichiers, d\'un plan ou d\'un long travail, réponds SEULEMENT [GROS] et rien d\'autre. Sinon réponds toi-même.\n\n' + entree;
+    const modele = petit ? cfg.modeleChatgptRapide : (cfg.modele || this.modeleDefaut);
+
+    return new Promise(async (resolve) => {
+      let texteFinal = '', parle = '', tourId = null, fini = false, decision = petit ? '?' : 'direct';
+      const phases = new Map();
+      const minuterie = setTimeout(() => etat.interrompre(), 180000);
+      const etat = {
+        fin: (r) => { if (fini) return; fini = true; clearTimeout(minuterie); if (this.tourActif === etat) this.tourActif = null; resolve(r); },
+        interrompre: () => new Promise((ok) => {
+          if (fini || !tourId) { etat.fin({ ok: false, erreur: 'annulee' }); return ok(); }
+          this.appel('turn/interrupt', { threadId: fil.id, turnId: tourId }, 5000);
+          const t = setTimeout(() => { etat.fin({ ok: false, erreur: 'annulee' }); ok(); }, 2500);
+          const avant = etat.fin; etat.fin = (r) => { clearTimeout(t); avant(r); ok(); };
+        }),
+        notification: (m) => {
+          const p = m.params || {};
+          if (p.threadId && p.threadId !== fil.id) return;
+          if (p.turnId && tourId && p.turnId !== tourId) return;
+          const item = p.item || {};
+          if (m.method === 'item/started' && item.type === 'agentMessage') phases.set(item.id, item.phase || null);
+          if (m.method === 'item/started' && item.type === 'webSearch' && item.query) surOutil({ genre: 'recherche', texte: item.query });
+          if (m.method === 'item/completed' && item.type === 'webSearch') sitesDans(JSON.stringify(item)).forEach((d) => surOutil({ genre: 'site', domaine: d }));
+          if (m.method === 'item/completed' && item.type === 'fileChange' && /ecran/.test(JSON.stringify(item.changes || ''))) surOutil({ genre: 'canvas', texte: '' });
+          if (m.method === 'item/agentMessage/delta') {
+            if (phases.get(p.itemId) === 'commentary') return; // « je vais chercher… » : pas lu
+            parle += p.delta || '';
+            if (decision === '?') {
+              const debut = parle.trimStart();
+              if (debut.length < 6 && !debut.includes(']')) return;
+              if (/^\[\s*GROS/i.test(debut)) { decision = 'gros'; return; }
+              decision = 'direct'; surTexte(parle); return;
+            }
+            if (decision === 'direct') surTexte(p.delta || '');
+          }
+          if (m.method === 'item/completed' && item.type === 'agentMessage' && item.phase !== 'commentary') {
+            texteFinal = (texteFinal ? texteFinal + ' ' : '') + (item.text || '');
+            if (decision === 'direct' && parle.trim() && !parle.endsWith(' ')) { surTexte(' '); parle += ' '; }
+          }
+          if (m.method === 'turn/completed') {
+            const t = p.turn || {};
+            if (t.status === 'completed') {
+              const rep = (texteFinal || parle).trim();
+              if (!rep) return etat.fin({ ok: false, erreur: 'inconnue', detail: 'réponse vide' });
+              if (petit && /^\s*\[\s*GROS/i.test(rep)) return etat.fin({ ok: false, erreur: 'gros' });
+              if (decision === '?') surTexte(rep); // réponse très courte
+              return etat.fin({ ok: true, texte: rep, petit });
+            }
+            if (t.status === 'interrupted') return etat.fin({ ok: false, erreur: 'annulee' });
+            const e = t.error || {};
+            const tout = `${e.message || ''} ${e.additionalDetails || ''} ${JSON.stringify(e.codexErrorInfo || '')}`;
+            return etat.fin({ ok: false, erreur: classerErreur(tout), detail: detailErreur(tout) || 'échec ChatGPT' });
+          }
+        },
+      };
+      this.tourActif = etat;
+      demande.surAnnulation(() => etat.interrompre());
+      fil.tours++;
+      const r = await this.appel('turn/start', { threadId: fil.id, input: [{ type: 'text', text: entree }], model: modele || null, effort });
+      if (!r || r.error || !r.result || !r.result.turn) {
+        const msg = (r && r.error && r.error.message) || 'turn/start refusé';
+        if (petit && /model/i.test(msg)) miniIndisponible = true;
+        this.oublierFil();
+        return etat.fin({ ok: false, erreur: petit && /model/i.test(msg) ? 'modele' : 'panne', detail: msg });
+      }
+      tourId = r.result.turn.id;
+      // Annulée pendant qu'on attendait l'accusé de réception : on arrête aussi la réponse côté ChatGPT
+      if (fini) this.appel('turn/interrupt', { threadId: fil.id, turnId: tourId }, 5000);
+    });
+  }
+}
+const codexChaud = new CodexChaud();
+
+// =====================================================================
 // Mémoire : conversations enregistrées + résumé après chaque conversation
 // =====================================================================
 let conversation = null; // { fichier, titre, debut }
@@ -690,9 +895,11 @@ function nomFichierConversation(titre) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}h${p(d.getMinutes())} - ${propre}.md`;
 }
 
+let modeExamen = false; // l'examen (outils/examen.js) ne laisse aucune trace
 function noterEchange(lui, bob) {
   historique.push({ lui, bob });
   if (historique.length > 40) historique = historique.slice(-40);
+  if (modeExamen) return;
   const cfg = lireConfig();
   try {
     if (!conversation) {
@@ -745,7 +952,7 @@ function resumerConversation(echanges, cfg) {
     const demande = { annulee: false, surAnnulation: () => {} };
     let nouvelle = '';
     if (claudeDispo) {
-      const vide = IS_WIN ? '""' : '';
+      const vide = argVide('claude');
       const r = await lancer('claude', ['-p', '--output-format', 'json', '--no-session-persistence', '--model', 'haiku',
         '--tools', vide, '--strict-mcp-config', '--disable-slash-commands', '--no-chrome'], consigne, demande);
       for (const ligne of String(r.stdout || '').trim().split('\n').reverse()) {
@@ -885,11 +1092,39 @@ async function traiterDemande(texte, demande, emettre) {
   for (const c of essais) {
     if (c === 'chatgpt' && codexDispo === false) { dernier = { ok: false, erreur: 'codex-absent' }; continue; }
     if (c === 'claude' && claudeDispo === false) { dernier = { ok: false, erreur: 'claude-absent' }; continue; }
-    const surTexte = (t) => { decoupe.ajouter(t); };
+    let aParle = false;
+    const surTexte = (t) => { if (t && t.trim()) aParle = true; decoupe.ajouter(t); };
     const surOutil = (o) => emettre({ type: 'outil', ...o });
-    let r;
+    let r = null;
     let petit = c === 'chatgpt' && effortCodex === 'minimal' && cfg.modeleChatgptRapide && !miniIndisponible;
-    if (petit) {
+
+    // ChatGPT gardé chaud (réponse mot à mot) ; l'ancienne méthode reste en secours
+    if (c === 'chatgpt' && cfg.chatgptChaud !== false && !codexChaud.enPanne) {
+      const effortChaud = effortCodex && effortCodex !== 'minimal' ? effortCodex : (cfg.reflexion || 'low');
+      r = await codexChaud.tour(texte, demande, surTexte, surOutil, { petit, effort: petit ? 'low' : effortChaud });
+      if (!r.ok && r.erreur === 'modele' && !demande.annulee) {
+        petit = false;
+        r = await codexChaud.tour(texte, demande, surTexte, surOutil, { petit: false, effort: effortChaud });
+      }
+      if (!r.ok && r.erreur === 'gros' && !demande.annulee) {
+        emettre({ type: 'attente', texte: PHRASES_ATTENTE[Math.floor(Math.random() * PHRASES_ATTENTE.length)] });
+        petit = false;
+        r = await codexChaud.tour(texte, demande, surTexte, surOutil, { petit: false, effort: internet ? 'medium' : (cfg.reflexion || 'low') });
+      }
+      if (r.ok) { petit = r.petit; codexChaud.echecs = 0; }
+      else if ((r.erreur === 'panne' || r.erreur === 'inconnue') && phrases.premier && !demande.annulee) {
+        // Rien n'a encore été dit : on jette le début de réponse et on redemande autrement
+        decoupe.vider(); phrases.vider();
+        // Le moteur chaud a un problème : on passe par l'ancienne méthode (et on l'abandonne après 2 échecs)
+        codexChaud.echecs = (codexChaud.echecs || 0) + 1;
+        if (r.erreur === 'panne' || codexChaud.echecs >= 2) codexChaud.enPanne = true;
+        journal('chatgpt.chaud.echec', { erreur: r.erreur, detail: r.detail || '' });
+        console.log('[chatgpt chaud] secours :', r.detail || r.erreur);
+        r = null;
+      }
+    }
+    if (r) { /* déjà répondu (ou erreur définitive) par le moteur chaud */ }
+    else if (petit) {
       r = await grosCodex(texte, demande, surTexte, 'low', surOutil, true);
       if (r.ok) petit = r.petit; // false si le petit modèle a été refusé en route
       else if (r.erreur === 'gros' && !demande.annulee) {
@@ -1221,7 +1456,8 @@ const serveur = http.createServer(async (req, res) => {
 
     // Question : la réponse arrive en morceaux (une ligne JSON par événement)
     if (p === '/api/demander' && req.method === 'POST') {
-      const { texte, minuteurs } = await lireCorps(req);
+      const { texte, minuteurs, examen } = await lireCorps(req);
+      modeExamen = !!examen;
       if (!texte || !String(texte).trim()) return envoyerJSON(res, 400, { ok: false, erreur: 'vide' });
       if (Array.isArray(minuteurs)) minuteursActifs = minuteurs.slice(0, 20);
       // Une nouvelle question remplace celle d'avant
@@ -1257,6 +1493,11 @@ const serveur = http.createServer(async (req, res) => {
     }
 
     if (p === '/api/ping') return envoyerJSON(res, 200, { ok: true }); // le lanceur vérifie que le moteur répond
+
+    if (p === '/api/credits' && req.method === 'GET') {
+      const l = codexChaud.pret ? await codexChaud.lireLimites() : null;
+      return envoyerJSON(res, 200, { ok: !!l, limites: l });
+    }
 
     if (p === '/api/quitter' && req.method === 'POST') {
       envoyerJSON(res, 200, { ok: true });
@@ -1298,14 +1539,17 @@ const serveur = http.createServer(async (req, res) => {
 
     if (p === '/api/nouvelle-conversation' && req.method === 'POST') {
       if (demandeCourante) demandeCourante.annuler();
-      const echanges = historique.slice();
+      const corpsNC = await lireCorps(req).catch(() => ({}));
+      const echanges = (corpsNC && corpsNC.examen) ? [] : historique.slice(); // examen : pas de résumé en mémoire
       historique = [];
       aSynchroniser = [];
       conversation = null;
+      codexChaud.oublierFil();
       if (echanges.length) {
         // Jarvis retient l'essentiel, puis le cerveau rapide redémarre avec la mémoire à jour
         resumerConversation(echanges, lireConfig()).then(() => rapide.redemarrer());
       }
+      else if (corpsNC && corpsNC.examen && rapide.pret) rapide.redemarrer(); // examen : chaque test part de zéro
       return envoyerJSON(res, 200, { ok: true });
     }
 
@@ -1321,6 +1565,7 @@ const serveur = http.createServer(async (req, res) => {
         historique = c.echanges.slice(-20);
         aSynchroniser = c.echanges.slice(-6); // le cerveau rapide reçoit la fin de cette conversation
         conversation = { fichier: path.basename(fichier), titre: c.titre };
+        codexChaud.oublierFil(); // le nouveau fil reçoit cette conversation au complet
         journal('reprise', { fichier, echanges: c.echanges.length });
         return envoyerJSON(res, 200, { ok: true, titre: c.titre, echanges: c.echanges.length });
       } catch { return envoyerJSON(res, 404, { ok: false }); }
@@ -1345,6 +1590,7 @@ function quitter() {
   try { if (tts) tts.kill(); } catch {}
   try { if (stt) stt.kill(); } catch {}
   rapide.arreter();
+  if (codexChaud.proc) tuerProc(codexChaud.proc);
   for (const p of processusEnCours) tuerProc(p);
   process.exit(0);
 }
@@ -1374,6 +1620,7 @@ serveur.listen(PORT, '127.0.0.1', async () => {
   else if (!IS_WIN) console.log('  ⚠ Claude Code introuvable :  sudo npm install -g @anthropic-ai/claude-code   puis :  claude');
   const cfg = lireConfig();
   if (claudeDispo && cfg.cerveau !== 'chatgpt' && cfg.modeVitesse !== 'complet') rapide.demarrer();
+  if (codexDispo && cfg.cerveau !== 'claude' && cfg.chatgptChaud !== false) codexChaud.demarrer(); // ChatGPT prêt d'avance
   demarrerTTS();
   demarrerSTT();
   console.log('');

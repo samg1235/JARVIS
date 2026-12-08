@@ -47,6 +47,12 @@
         <div class="message-principal" id="statut">Jarvis est en pause</div>
         <div class="message-sous" id="sousStatut">Appuie sur le micro pour activer Jarvis</div>
       </div>
+      <div class="entendu" id="entendu"></div>
+      <div class="echange" id="echange">
+        <div class="ligne ligne-lui" id="ligneLui"></div>
+        <div class="ligne ligne-bob" id="ligneBob"></div>
+        <div class="cerveau" id="cerveau"></div>
+      </div>
 
 
       <div class="boutons-bob" id="boutons">
@@ -56,13 +62,7 @@
 
       <div class="activite" id="activite"></div>
       <div class="indice" id="indice"></div>
-      <div class="entendu" id="entendu"></div>
 
-      <div class="echange" id="echange">
-        <div class="ligne ligne-lui" id="ligneLui"></div>
-        <div class="ligne ligne-bob" id="ligneBob"></div>
-        <div class="cerveau" id="cerveau"></div>
-      </div>
     </section>
 
     <section class="ecran" id="ecran" hidden>
@@ -82,6 +82,7 @@
 
   <!-- Minuteurs et rappels -->
   <div class="minuteurs" id="minuteurs"></div>
+  <div class="credits-alerte" id="creditsAlerte" hidden></div>
 
   <!-- Musique et vidéos (YouTube) -->
   <div class="lecteur" id="lecteur" hidden>
@@ -143,6 +144,8 @@
         </label>
       </div>
 
+      <div class="credits-reglages" id="creditsReglages"></div>
+
       <label>Pause avant qu'il réponde (secondes de silence)
         <input name="pauseSec" type="number" step="0.5" min="0.5" max="8">
       </label>
@@ -166,7 +169,7 @@
 
       <details class="avance">
         <summary>Réglages avancés</summary>
-        <label class="case"><input type="checkbox" name="reveilVocal"> Réveiller Jarvis en disant une phrase (au lieu du bouton)</label>
+        <label class="case"><input type="checkbox" name="reveilVocal"> Mains libres : dire « Hey Jarvis » pour lui parler</label>
         <div class="deux">
           <label>Phrase pour réveiller Jarvis
             <input name="phraseReveil" placeholder="bonjour jarvis">
@@ -246,8 +249,9 @@
     </form>
   </div>
 
-  <script src="vad/ort.min.js"></script>
+  <script src="vad/ort.wasm.min.js"></script>
   <script src="vad/bundle.min.js"></script>
+  <script src="reveil.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

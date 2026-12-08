@@ -17,3 +17,6 @@ outils/dernier-test.txt
 start.bat
 install-voix.bat
 install-ecoute.bat
+outils/examen-resultat.txt
+outils/test-voix-realtime.txt
+outils/test-voix-realtime.wav

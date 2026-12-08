@@ -254,3 +254,21 @@ body.avec-ecran .minuteurs { left: calc((100vw - var(--largeur-canvas)) / 2); }
 .lecteur.grand { left: 50%; bottom: auto; top: 50%; transform: translate(-50%, -50%); width: min(1100px, 86vw); z-index: 12; }
 body.avec-ecran .lecteur.grand { left: calc((100vw - var(--largeur-canvas)) / 2); width: min(900px, calc(100vw - var(--largeur-canvas) - 48px)); }
 .lecteur.grand .lecteur-titre { font-size: 17px; }
+
+/* ---------- Lisible de loin (garage) ---------- */
+.echange { margin: 2.2vh auto 1.6vh; max-width: 980px; }
+.ligne { max-width: 980px; }
+.ligne-lui { font-size: clamp(19px, 1.7vw, 26px); }
+.ligne-bob { font-size: clamp(24px, 2.5vw, 38px); line-height: 1.35; color: #e8eeff; font-weight: 500; margin-top: 10px; }
+.cerveau { margin-top: 10px; }
+.entendu { font-size: clamp(18px, 1.6vw, 24px); }
+.minuteur { font-size: 28px; padding: 12px 14px 12px 22px; }
+.minuteur .nom { font-size: 20px; }
+/* Avec le canvas ouvert, la réponse reste visible (plus petite) */
+body.avec-ecran .echange { display: block; margin: 1.6vh auto 1.2vh; }
+body.avec-ecran .ligne-bob { font-size: clamp(19px, 1.6vw, 26px); }
+body.avec-ecran .ligne-lui { font-size: clamp(16px, 1.2vw, 20px); }
+/* Crédits ChatGPT presque épuisés : petite pastille en haut */
+.credits-alerte { position: fixed; top: 22px; left: 50%; transform: translateX(-50%); z-index: 9; padding: 8px 16px; border-radius: 999px;
+  background: rgba(255, 170, 60, .18); border: 1px solid rgba(255, 190, 100, .45); color: #ffd9a8; font-size: 16px; }
+.credits-reglages { font-size: 14px; color: var(--texte-doux); margin-top: 6px; }
