@@ -37,7 +37,7 @@ const lireMemoire = () => { try { return fs.readFileSync(MEMOIRE, 'utf8').trim()
 // Configuration
 // =====================================================================
 const DEFAULT_CONFIG = {
-  nom: 'Sylvain',
+  nom: '',                  // son prénom (Réglages)
   phraseReveil: 'bonjour jarvis',
   reveilVocal: false,       // false : on appuie sur un bouton pour parler (pas de « Bonjour Jarvis »)
   phraseFin: 'merci',
@@ -470,16 +470,16 @@ const rapide = new ClaudeChaud();
 // Gros modèle : Claude (Sonnet) ou ChatGPT (Codex), lancé à la demande
 // =====================================================================
 function promptComplet(texte, cfg) {
-  const l = [contexteMaintenant(cfg), etatMinuteurs(), `Tu parles à ${cfg.nom}, dans son garage. Ne dis jamais son nom.`,
+  const l = [contexteMaintenant(cfg), etatMinuteurs(), `Tu parles à ${cfg.nom || 'la personne du garage'}, dans son garage. Ne dis jamais son nom.`,
     'Dossiers externes que tu peux consulter (lecture seulement) :',
     cfg.dossiers.length ? cfg.dossiers.map((d) => `- ${d}`).join('\n') : '- (aucun)',
     'Tes documents sont dans ./documents, le canvas dans ./ecran, les anciennes conversations complètes dans ./conversations (voir AGENTS.md).',
     '', 'Ta mémoire (MEMOIRE.md) :', lireMemoire()];
   if (historique.length) {
     l.push('', 'Conversation jusqu\'ici :');
-    for (const h of historique.slice(-8)) l.push(`${cfg.nom} : ${h.lui}`, `Jarvis : ${h.bob}`);
+    for (const h of historique.slice(-8)) l.push(`${cfg.nom || 'Lui'} : ${h.lui}`, `Jarvis : ${h.bob}`);
   }
-  l.push('', `${cfg.nom} dit maintenant (transcrit par micro, peut contenir des erreurs) : ${texte}`);
+  l.push('', `${cfg.nom || 'Il'} dit maintenant (transcrit par micro, peut contenir des erreurs) : ${texte}`);
   return l.join('\n');
 }
 
@@ -699,7 +699,7 @@ function noterEchange(lui, bob) {
       fs.writeFileSync(path.join(CONVERSATIONS, conversation.fichier),
         `# ${conversation.titre}\n\n_${new Date().toLocaleString('fr-CA')}_\n\n`, 'utf8');
     }
-    fs.appendFileSync(path.join(CONVERSATIONS, conversation.fichier), `**${cfg.nom} :** ${lui}\n\n**Jarvis :** ${bob}\n\n`, 'utf8');
+    fs.appendFileSync(path.join(CONVERSATIONS, conversation.fichier), `**${cfg.nom || 'Lui'} :** ${lui}\n\n**Jarvis :** ${bob}\n\n`, 'utf8');
   } catch (e) { console.log('[mémoire] impossible d\'écrire la conversation :', e.message); }
 }
 
@@ -730,9 +730,9 @@ let resumeEnCours = Promise.resolve();
 function resumerConversation(echanges, cfg) {
   if (!echanges.length) return resumeEnCours;
   resumeEnCours = resumeEnCours.then(async () => {
-    const texte = echanges.map((h) => `${cfg.nom} : ${h.lui}\nBob : ${h.bob}`).join('\n');
+    const texte = echanges.map((h) => `${cfg.nom || 'Lui'} : ${h.lui}\nBob : ${h.bob}`).join('\n');
     const consigne = [
-      'Tu tiens la mémoire de Jarvis, l\'assistant vocal du garage de ' + cfg.nom + '.',
+      'Tu tiens la mémoire de Jarvis, l\'assistant vocal du garage' + (cfg.nom ? ' de ' + cfg.nom : '') + '.',
       'Voici la mémoire actuelle, puis la conversation qui vient de finir.',
       'Réécris la mémoire COMPLÈTE en Markdown, avec les mêmes sections (# Mémoire de Jarvis, ## Projets, ## À se rappeler, ## Dernières conversations).',
       '- Ajoute seulement les infos durables : projets, mesures, matériaux, décisions, outils qu\'il a, préférences, choses qu\'il a demandé de retenir.',
@@ -820,7 +820,7 @@ async function traiterDemande(texte, demande, emettre) {
       aSynchroniser = [];
     }
     const em = etatMinuteurs();
-    contenu += `(${contexteMaintenant(cfg)})\n${em ? em + '\n' : ''}${cfg.nom} dit (transcrit par micro, peut contenir des erreurs) : ${texte}`;
+    contenu += `(${contexteMaintenant(cfg)})\n${em ? em + '\n' : ''}${cfg.nom || 'Il'} dit (transcrit par micro, peut contenir des erreurs) : ${texte}`;
 
     let decision = '?', tampon = '';
     const surTexte = (t) => {

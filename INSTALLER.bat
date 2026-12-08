@@ -81,7 +81,7 @@ call codex login
 
 rem --- Reglages de depart
 if not exist config.json (
-  > config.json echo {"nom": "Sylvain", "cerveau": "auto-chatgpt", "reconnaissance": "navigateur"}
+  > config.json echo {"nom": "", "cerveau": "auto-chatgpt", "reconnaissance": "navigateur"}
 )
 
 rem --- 6. Test

@@ -20,7 +20,7 @@ const TEXTES = {
   veille:    () => cfg.reveilVocal
     ? [`Dis « ${majuscule(cfg.phraseReveil)} »`, 'Jarvis attend que tu l\'appelles']
     : ['Jarvis est prêt', 'Appuie sur « Parler à Jarvis »'],
-  ecoute:    () => [`Je t'écoute, ${cfg.nom}…`, 'Qu\'est-ce que je peux faire pour toi ?'],
+  ecoute:    () => [cfg.nom ? `Je t'écoute, ${cfg.nom}…` : 'Je t\'écoute…', 'Qu\'est-ce que je peux faire pour toi ?'],
   reflexion: () => ['Je réfléchis…', ''],
   parle:     () => ['Jarvis parle…', 'Parle par-dessus lui pour le couper'],
   muet:      () => ['Micro coupé', 'Jarvis n\'écoute pas'],
@@ -53,7 +53,7 @@ function changerEtat(nouvel, principal, sous) {
 async function chargerConfig() {
   const r = await fetch('/api/config');
   cfg = await r.json();
-  $('nom').textContent = cfg.nom;
+  $('nom').textContent = cfg.nom || '';
 }
 
 // ---------------------------------------------------------------
@@ -1457,7 +1457,7 @@ $('formReglages').onsubmit = async (e) => {
   const ancienneEcoute = cfg.reconnaissance;
   cfg = await r.json();
   if (cfg.reconnaissance !== ancienneEcoute) return location.reload(); // changer d'écoute demande de recharger
-  $('nom').textContent = cfg.nom;
+  $('nom').textContent = cfg.nom || '';
   choisirVoix();
   $('voile').hidden = true;
   changerEtat(etat); // rafraîchir les textes
@@ -1582,7 +1582,7 @@ function boucle(tms) {
   try {
     await chargerConfig();
   } catch {
-    cfg = { nom: 'Sylvain', phraseReveil: 'bonjour jarvis', phraseFin: 'merci', langue: 'fr-CA', vitesseVoix: 1, fermetureAutoSec: 120, dossiers: [] };
+    cfg = { nom: '', phraseReveil: 'bonjour jarvis', phraseFin: 'merci', langue: 'fr-CA', vitesseVoix: 1, fermetureAutoSec: 120, dossiers: [] };
     avertir('Le serveur de Jarvis ne répond pas. Lance « node server.js ».');
   }
   changerEtat('off');
