@@ -118,6 +118,9 @@
     <form class="reglages" id="formReglages">
       <h2>Réglages</h2>
 
+      <label class="case interrupteur"><input type="checkbox" name="reveilVocal">
+        <span><b>Mains libres</b> : dis « Hey Jarvis » pour lui parler, sans toucher l'écran</span></label>
+
       <div class="deux">
         <label>Ton nom
           <input name="nom" required>
@@ -151,7 +154,7 @@
       </label>
 
       <div class="deux">
-        <label>Qui répond ?
+        <label id="choixCerveau">Qui répond ?
           <select name="cerveau">
             <option value="auto-claude">Claude (ChatGPT si plus de crédits)</option>
             <option value="auto-chatgpt">ChatGPT (Claude si plus de crédits)</option>
@@ -159,17 +162,16 @@
             <option value="chatgpt">ChatGPT seulement</option>
           </select>
         </label>
-        <label>Comment Jarvis t'entend
+        <label id="choixEcoute">Comment Jarvis t'entend
           <select name="reconnaissance">
             <option value="auto">Whisper, sur l'ordi</option>
-            <option value="navigateur">Le navigateur (Chrome ou Edge)</option>
+            <option value="navigateur">Le navigateur</option>
           </select>
         </label>
       </div>
 
       <details class="avance">
         <summary>Réglages avancés</summary>
-        <label class="case"><input type="checkbox" name="reveilVocal"> Mains libres : dire « Hey Jarvis » pour lui parler</label>
         <div class="deux">
           <label>Phrase pour réveiller Jarvis
             <input name="phraseReveil" placeholder="bonjour jarvis">
@@ -186,7 +188,7 @@
               <option value="complet">Toujours complet</option>
             </select>
           </label>
-          <label>Gros modèle Claude
+          <label class="si-claude">Gros modèle Claude
             <select name="modeleClaude">
               <option value="sonnet">Sonnet</option>
               <option value="haiku">Haiku</option>
@@ -195,18 +197,18 @@
           </label>
         </div>
         <div class="deux">
-          <label>Modèle Whisper
+          <label class="si-whisper">Modèle Whisper
             <select name="sttModele">
               <option value="large-v3-turbo">Large v3 turbo</option>
               <option value="medium">Medium</option>
               <option value="small">Small</option>
             </select>
           </label>
-          <label>Silence de fin de phrase (ms)
+          <label class="si-whisper">Silence de fin de phrase (ms)
             <input name="silenceFinMs" type="number" min="300" max="2000" step="50">
           </label>
         </div>
-        <label>Langue de l'écoute (Whisper)
+        <label class="si-whisper">Langue de l'écoute (Whisper)
           <select name="langueEcoute">
             <option value="auto">Français ou anglais (détecte chaque phrase)</option>
             <option value="fr">Toujours français</option>

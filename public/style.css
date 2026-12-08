@@ -8,7 +8,7 @@
   --texte-doux: rgba(226, 232, 255, 0.62);
   --verre: rgba(255, 255, 255, 0.06);
   --verre-bord: rgba(255, 255, 255, 0.12);
-  --police: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  --police: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI Variable Display", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
 }
 
 * { box-sizing: border-box; }
@@ -272,3 +272,53 @@ body.avec-ecran .ligne-lui { font-size: clamp(16px, 1.2vw, 20px); }
 .credits-alerte { position: fixed; top: 22px; left: 50%; transform: translateX(-50%); z-index: 9; padding: 8px 16px; border-radius: 999px;
   background: rgba(255, 170, 60, .18); border: 1px solid rgba(255, 190, 100, .45); color: #ffd9a8; font-size: 16px; }
 .credits-reglages { font-size: 14px; color: var(--texte-doux); margin-top: 6px; }
+
+/* Case « Mains libres » bien visible en haut des réglages */
+.reglages label.case.interrupteur { font-size: 17px; padding: 14px 16px; border-radius: 14px; background: rgba(90, 140, 255, .12);
+  border: 1px solid rgba(120, 160, 255, .35); margin-bottom: 14px; cursor: pointer; }
+.reglages label.case.interrupteur input { width: 22px; height: 22px; accent-color: #5b8cff; flex: none; }
+/* Ce qui n'existe pas sur cet ordi (Claude, Whisper) est caché */
+.sans-claude .si-claude, .sans-whisper .si-whisper { display: none !important; }
+
+/* ---------- Écrans Windows agrandis (125 %, 150 %) et petits écrans : tout doit tenir sans défiler ---------- */
+.ligne-bob { max-height: 36vh; overflow-y: auto; scrollbar-width: thin; }
+.minuteur .nom { max-width: 16em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-height: 860px) {
+  .vague-zone { height: clamp(56px, 14vh, 200px); }
+  .message { margin-top: .4vh; min-height: 60px; }
+  .message-principal { font-size: clamp(22px, 4.4vh, 34px); }
+  .echange { margin: 1vh auto .8vh; }
+  .ligne-lui { font-size: clamp(16px, 2.6vh, 22px); }
+  .ligne-bob { font-size: clamp(20px, min(2.5vw, 4.4vh), 34px); margin-top: 6px; }
+  .cerveau { margin-top: 4px; }
+  .indice { margin-top: 6px; }
+  .minuteurs { top: 96px; }
+  .minuteur { font-size: 22px; padding: 8px 10px 8px 18px; }
+  .minuteur .nom { font-size: 17px; }
+}
+/* Avec le canvas ouvert : les minuteurs restent dans la colonne de gauche */
+body.avec-ecran .minuteurs { left: 16px; right: calc(var(--largeur-canvas, 52vw) + 16px); transform: none; }
+body.avec-ecran .minuteur { font-size: 19px; padding: 7px 8px 7px 14px; }
+body.avec-ecran .minuteur .nom { font-size: 15px; max-width: 9em; }
+.credits-reglages { margin: 2px 0 12px; }
+/* Enregistrer / Annuler toujours visibles, même quand les réglages défilent (Windows à 150 %) */
+form.reglages > .boutons { position: sticky; bottom: 0; z-index: 2; margin: 8px -32px 0; padding: 12px 32px 4px;
+  background: #0c1532; border-top: 1px solid var(--verre-bord); flex-wrap: wrap; }
+@media (max-height: 820px) { .reglages { max-height: 94vh; padding-top: 22px; } .reglages h2 { margin-bottom: 12px; font-size: 23px; } }
+form.reglages > .boutons #diagVoix { order: 9; margin-top: 2px !important; }
+form.reglages > .boutons #diagVoix:empty { display: none; }
+.reglages { padding-bottom: 14px; }
+body.avec-ecran .minuteurs { top: 110px; }
+/* Windows 11 : barres de défilement et listes déroulantes sombres, écran tactile du tout-en-un */
+:root { color-scheme: dark; }
+* { scrollbar-width: thin; scrollbar-color: rgba(150,170,255,.35) transparent; }
+button, .minuteur, label.case { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+/* Longues dictées / longues réponses : la question tient sur 2 lignes, la réponse défile dans sa boîte, les boutons restent visibles */
+.ligne-lui { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
+.ligne-lui.ouverte { -webkit-line-clamp: unset; line-clamp: unset; max-height: 22vh; overflow-y: auto; }
+.ligne-lui::after { content: none; }
+.ligne-lui { cursor: pointer; }
+.ligne-bob { max-height: 34vh; overflow-y: auto; overscroll-behavior: contain; padding: 0 8px; }
+.ligne-bob.deborde { -webkit-mask-image: linear-gradient(#000 82%, transparent); mask-image: linear-gradient(#000 82%, transparent); }
+.ligne-bob.deborde.au-bout { -webkit-mask-image: none; mask-image: none; }
+@media (max-height: 760px) { .ligne-bob { max-height: 30vh; } }

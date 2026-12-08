@@ -770,6 +770,12 @@ class CodexChaud {
       if (m.id !== undefined && m.method) { this.requeteServeur(m); continue; }
       if (m.id !== undefined) { const f = this.attente.get(m.id); if (f) { this.attente.delete(m.id); f(m); } continue; }
       if (m.method === 'account/rateLimits/updated') { this.limites = (m.params && m.params.rateLimits) || this.limites; continue; }
+      if (m.method === 'account/login/completed') {
+        const q = m.params || {};
+        this.connexion = { enCours: false, ok: !!q.success, erreur: q.error || '' };
+        if (q.success) { this.enPanne = false; this.echecs = 0; this.oublierFil(); journal('chatgpt.reconnecte', {}); }
+        continue;
+      }
       if (this.tourActif) this.tourActif.notification(m);
     }
   }
@@ -784,6 +790,22 @@ class CodexChaud {
     return this.limites;
   }
   oublierFil() { this.fil = null; }
+  // Compte ChatGPT : connecté ? (sans terminal)
+  async compte() {
+    if (!(await this.demarrer())) return { ok: false };
+    const r = await this.appel('account/read', { refreshToken: false }, 10000);
+    if (!r || r.error || !r.result) return { ok: false };
+    const a = r.result.account;
+    return { ok: true, connecte: !!a, email: a && a.email, plan: a && a.planType };
+  }
+  // Lance la connexion ChatGPT : renvoie l'adresse de la page de connexion à ouvrir
+  async connecter() {
+    if (!(await this.demarrer())) return { ok: false, erreur: 'moteur ChatGPT introuvable' };
+    const r = await this.appel('account/login/start', { type: 'chatgpt' }, 15000);
+    if (!r || r.error || !r.result || !r.result.authUrl) return { ok: false, erreur: (r && r.error && r.error.message) || 'refusé' };
+    this.connexion = { enCours: true, ok: false, erreur: '', id: r.result.loginId };
+    return { ok: true, url: r.result.authUrl };
+  }
   async nouveauFil(cfg) {
     const plein = IS_WIN && (cfg.sandboxWindows === 'complet' || (PROFILS_CODEX[profilCodex] || {}).plein);
     const config = { web_search: 'live' };
@@ -1494,12 +1516,24 @@ const serveur = http.createServer(async (req, res) => {
 
     if (p === '/api/ping') return envoyerJSON(res, 200, { ok: true }); // le lanceur vérifie que le moteur répond
 
+    if (p === '/api/compte' && req.method === 'GET') {
+      if (!codexDispo) return envoyerJSON(res, 200, { ok: false });
+      return envoyerJSON(res, 200, await codexChaud.compte());
+    }
+    if (p === '/api/reconnecter' && req.method === 'POST') {
+      return envoyerJSON(res, 200, await codexChaud.connecter());
+    }
+    if (p === '/api/reconnecter' && req.method === 'GET') {
+      return envoyerJSON(res, 200, codexChaud.connexion || { enCours: false, ok: false });
+    }
+
     if (p === '/api/credits' && req.method === 'GET') {
       const l = codexChaud.pret ? await codexChaud.lireLimites() : null;
       return envoyerJSON(res, 200, { ok: !!l, limites: l });
     }
 
     if (p === '/api/quitter' && req.method === 'POST') {
+      try { fs.writeFileSync(path.join(INTERNE, 'arret.txt'), 'arrêt demandé'); } catch {}
       envoyerJSON(res, 200, { ok: true });
       setTimeout(quitter, 200);
       return;

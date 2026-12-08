@@ -543,6 +543,7 @@ const nbMots = (t) => normaliser(t).split(' ').filter(Boolean).length;
 
 function afficherLui(texte) {
   $('ligneLui').textContent = texte;
+  $('ligneLui').classList.remove('ouverte');
   $('ligneLui').classList.add('visible');
 }
 
@@ -775,6 +776,7 @@ async function poserQuestion(texte, { anticipee = false } = {}) {
       dit = (dit + ' ' + ev.texte).trim();
       $('ligneBob').textContent = dit;
       $('ligneBob').classList.add('visible');
+      majDebordeReponse();
       direPhrase(ev.texte);
     } else if (ev.type === 'fin') {
       if (ev.affichage) majEcran(ev.affichage);
@@ -1520,6 +1522,16 @@ $('btnReglages').onclick = () => {
   f.elements.reveilVocal.checked = !!cfg.reveilVocal;
   f.elements.dossiers.value = (cfg.dossiers || []).join('\n');
   verifierCredits().then(() => { if ($('creditsReglages')) $('creditsReglages').textContent = texteCredits(); });
+  // N'afficher que ce qui existe sur cet ordi (ex. pas de Claude ni de Whisper chez papa)
+  fetch('/api/etat').then((x) => x.json()).then((e) => {
+    const form = $('formReglages');
+    form.classList.toggle('sans-claude', !e.claude);
+    form.classList.toggle('sans-whisper', !e.whisper);
+    for (const o of form.elements.cerveau.options) o.hidden = !e.claude && /claude/.test(o.value) && o.value !== 'auto-chatgpt';
+    if (!e.claude) for (const o of form.elements.cerveau.options) if (o.value === 'auto-chatgpt') o.textContent = 'ChatGPT';
+    $('choixCerveau').hidden = !e.claude || !e.codex;
+    $('choixEcoute').hidden = !e.whisper;
+  }).catch(() => {});
   $('voile').hidden = false;
 };
 $('btnAnnuler').onclick = () => ($('voile').hidden = true);
@@ -1801,3 +1813,15 @@ function texteCredits() {
 }
 setTimeout(verifierCredits, 8000);
 setInterval(verifierCredits, 5 * 60 * 1000);
+
+// Réponse longue : elle défile dans sa boîte (molette / doigt) ; un fondu en bas montre qu'il en reste.
+function majDebordeReponse() {
+  const b = $('ligneBob');
+  const deborde = b.scrollHeight > b.clientHeight + 4;
+  b.classList.toggle('deborde', deborde);
+  b.classList.toggle('au-bout', !deborde || b.scrollTop + b.clientHeight >= b.scrollHeight - 4);
+}
+$('ligneBob').addEventListener('scroll', majDebordeReponse, { passive: true });
+addEventListener('resize', majDebordeReponse);
+// Question longue : coupée à 2 lignes, un clic l'affiche au complet.
+$('ligneLui').addEventListener('click', () => $('ligneLui').classList.toggle('ouverte'));
