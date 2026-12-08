@@ -1,0 +1,1605 @@
+// Jarvis — interface vocale
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+
+// ---------------------------------------------------------------
+// État
+// ---------------------------------------------------------------
+// off       : pas encore activé (il faut un clic pour le micro)
+// veille    : écoute seulement la phrase de réveil
+// ecoute    : conversation ouverte, écoute les questions
+// reflexion : Codex réfléchit
+// parle     : Jarvis répond à voix haute
+let etat = 'off';
+let cfg = null;
+let voixChoisie = null;
+
+const TEXTES = {
+  off:       () => ['Jarvis est en pause', 'Appuie sur « Activer Jarvis »'],
+  veille:    () => cfg.reveilVocal
+    ? [`Dis « ${majuscule(cfg.phraseReveil)} »`, 'Jarvis attend que tu l\'appelles']
+    : ['Jarvis est prêt', 'Appuie sur « Parler à Jarvis »'],
+  ecoute:    () => [`Je t'écoute, ${cfg.nom}…`, 'Qu\'est-ce que je peux faire pour toi ?'],
+  reflexion: () => ['Je réfléchis…', ''],
+  parle:     () => ['Jarvis parle…', 'Parle par-dessus lui pour le couper'],
+  muet:      () => ['Micro coupé', 'Jarvis n\'écoute pas'],
+};
+
+// Journal de diagnostic (écrit dans bob/.bob/journal.txt par le serveur)
+function journal(type, donnees) {
+  try { fetch('/api/journal', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type, donnees }) }); } catch {}
+}
+
+function majuscule(s) { return (s || '').replace(/(^|\s)(\S)/g, (m, a, b) => a + b.toUpperCase()); }
+
+function changerEtat(nouvel, principal, sous) {
+  if (nouvel !== etat) journal('etat', { de: etat, a: nouvel });
+  etat = nouvel;
+  document.body.className = document.body.className.replace(/\betat-\S+/g, '').trim() + ' etat-' + nouvel;
+  const [p, s] = TEXTES[nouvel] ? TEXTES[nouvel]() : ['', ''];
+  $('statut').textContent = principal ?? p;
+  $('sousStatut').textContent = sous ?? s;
+  $('indice').textContent = (nouvel === 'ecoute' || nouvel === 'reflexion' || nouvel === 'parle')
+    ? `Dis « ${majuscule(cfg.phraseFin)} » pour terminer la conversation` : '';
+  majBoutons();
+  ecouteSelonEtat();
+  ajusterVolumeLecteur();
+}
+
+// ---------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------
+async function chargerConfig() {
+  const r = await fetch('/api/config');
+  cfg = await r.json();
+  $('nom').textContent = cfg.nom;
+}
+
+// ---------------------------------------------------------------
+// Horloge et salutation
+// ---------------------------------------------------------------
+function majHorloge() {
+  const d = new Date();
+  const h = d.getHours();
+  $('salutation').textContent = h < 12 ? 'Bonjour' : h < 18 ? 'Bon après-midi' : 'Bonsoir';
+  $('horloge').textContent = d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+  $('date').textContent = d.toLocaleDateString('fr-CA', { weekday: 'long', day: 'numeric', month: 'long' });
+}
+setInterval(majHorloge, 10000);
+majHorloge();
+
+// ---------------------------------------------------------------
+// Texte : normalisation et détection des phrases
+// ---------------------------------------------------------------
+function normaliser(s) {
+  return (s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ').trim();
+}
+function distance(a, b) {
+  const m = a.length, n = b.length;
+  if (!m) return n; if (!n) return m;
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+    for (let j = 1; j <= n; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    prev = cur;
+  }
+  return prev[n];
+}
+function ressemblance(a, b) {
+  const max = Math.max(a.length, b.length) || 1;
+  return 1 - distance(a, b) / max;
+}
+// Cherche la phrase de réveil dans le texte (tolère les petites erreurs de transcription).
+// Retourne null si absente, sinon le texte qui suit la phrase.
+function trouverPhrase(texte, phrase, seuil = 0.72) {
+  // chaque mot normalisé garde l'index du mot original d'où il vient
+  const originaux = (texte || '').trim().split(/\s+/).filter(Boolean);
+  const mots = [];
+  originaux.forEach((o, idx) => normaliser(o).split(' ').filter(Boolean).forEach((m) => mots.push({ m, idx })));
+  const cible = normaliser(phrase);
+  const n = cible.split(' ').length;
+  let meilleur = { score: 0, fin: -1 };
+  const motsCible = cible.split(' ');
+  for (const taille of [n, n + 1, n - 1]) {
+    if (taille < 1) continue;
+    for (let i = 0; i + taille <= mots.length; i++) {
+      const fenetre = mots.slice(i, i + taille).map((x) => x.m);
+      let score = ressemblance(fenetre.join(' '), cible);
+      if (taille === n) {
+        // chaque mot doit ressembler au mot attendu (« bonjour tout » ≠ « bonjour bob »)
+        const pire = Math.min(...motsCible.map((m, j) => ressemblance(fenetre[j], m)));
+        if (pire < 0.55) score = 0;
+      } else if (score < 0.82) {
+        score = 0; // mots collés ou séparés : on exige une ressemblance plus forte
+      }
+      if (score > meilleur.score) meilleur = { score, fin: i + taille };
+    }
+  }
+  if (meilleur.score < seuil) return null;
+  // texte original qui suit la phrase (avec ponctuation et accents)
+  const dernierOriginal = mots[meilleur.fin - 1].idx;
+  return originaux.slice(dernierOriginal + 1).join(' ').replace(/^[,.!?;:\s]+/, '').trim();
+}
+// Ce qu'on entend ressemble à ce que Jarvis dit en ce moment → c'est l'écho de sa voix
+function estEcho(texte) {
+  const mots = normaliser(texte).split(' ').filter(Boolean);
+  if (!mots.length) return true;
+  const motsBob = new Set(normaliser(texteEnCours).split(' '));
+  const communs = mots.filter((m) => motsBob.has(m)).length;
+  return communs / mots.length >= 0.5;
+}
+function estStop(texte) {
+  const t = normaliser(texte);
+  if (/\b(musique|video|youtube|toune|chanson|minuteur|timer|chrono|rappel)\b/.test(t)) return false;
+  return /\b(arrete|arretes|stop|stoppe|tais toi|chut|laisse faire|c est beau|c est bon|ok ok)\b/.test(t);
+}
+
+// La phrase de fin compte seulement si c'est (presque) tout ce qu'il a dit : « merci », « ok merci Jarvis »
+function estPhraseFin(texte) {
+  const t = normaliser(texte);
+  const f = normaliser(cfg.phraseFin);
+  if (!t) return false;
+  const mots = t.split(' ');
+  if (mots.length > f.split(' ').length + 3) return false;
+  return t === f || t.includes(f) || ressemblance(t, f) > 0.8;
+}
+
+// ---------------------------------------------------------------
+// Sons (petit carillon)
+// ---------------------------------------------------------------
+let audioCtx = null;
+function carillon(monte = true) {
+  if (!audioCtx) return;
+  const t = audioCtx.currentTime;
+  const notes = monte ? [660, 990] : [880, 520];
+  notes.forEach((f, i) => {
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = 'sine'; o.frequency.value = f;
+    g.gain.setValueAtTime(0, t + i * 0.11);
+    g.gain.linearRampToValueAtTime(0.12, t + i * 0.11 + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + i * 0.11 + 0.35);
+    o.connect(g).connect(audioCtx.destination);
+    o.start(t + i * 0.11); o.stop(t + i * 0.11 + 0.4);
+  });
+}
+
+// ---------------------------------------------------------------
+// Micro (niveau sonore pour l'orbe et l'onde)
+// ---------------------------------------------------------------
+let analyseur = null;
+let donneesFreq = null;
+let donneesTemps = null;
+let niveauMicro = 0;
+
+async function ouvrirMicro() {
+  audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') await audioCtx.resume();
+  const flux = await navigator.mediaDevices.getUserMedia({
+    // Pas de suppression de bruit du navigateur : elle coupe la fin des phrases dites doucement
+    audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: true }
+  });
+  fluxMicro = flux;
+  const source = audioCtx.createMediaStreamSource(flux);
+  analyseur = audioCtx.createAnalyser();
+  analyseur.fftSize = 512;
+  analyseur.smoothingTimeConstant = 0.75;
+  source.connect(analyseur);
+  donneesFreq = new Uint8Array(analyseur.frequencyBinCount);
+  donneesTemps = new Uint8Array(analyseur.fftSize);
+}
+function lireNiveauMicro() {
+  if (!analyseur) return 0;
+  analyseur.getByteTimeDomainData(donneesTemps);
+  let s = 0;
+  for (let i = 0; i < donneesTemps.length; i++) { const v = (donneesTemps[i] - 128) / 128; s += v * v; }
+  const rms = Math.sqrt(s / donneesTemps.length);
+  return Math.min(1, rms * 4.5);
+}
+
+// ---------------------------------------------------------------
+// Écoute avec Whisper : on détecte quand il parle, puis on envoie la phrase
+// au serveur qui la transcrit sur l'ordinateur.
+// ---------------------------------------------------------------
+let modeWhisper = false;      // true quand Whisper est prêt et choisi
+let fluxMicro = null;
+const vadSeuil = { actif: false, parle: false, preroll: [], paquets: [], silence: 0, voix: 0, bruit: 0.004, sortie: 0, voises: 0, pic: 0 };
+
+// Détection de la voix avec Silero VAD (petit modèle d'IA open source) : il reconnaît la voix
+// humaine même quand on parle doucement ou qu'on fait une pause, contrairement à un simple seuil de volume.
+let micVad = null;
+let silero = false;
+async function ouvrirSilero() {
+  if (!window.vad || !window.ort) return false;
+  try {
+    ort.env.wasm.wasmPaths = '/vad/';
+    ort.env.wasm.numThreads = 1;
+    micVad = await window.vad.MicVAD.new({
+      model: 'v5',
+      audioContext: audioCtx,
+      getStream: async () => fluxMicro,
+      pauseStream: async () => {},
+      resumeStream: async (s) => s,
+      baseAssetPath: '/vad/',
+      onnxWASMBasePath: '/vad/',
+      positiveSpeechThreshold: 0.5,
+      negativeSpeechThreshold: 0.35,
+      redemptionMs: Math.max(800, Number(cfg.silenceFinMs) || 900), // pause tolérée au milieu d'une phrase
+      preSpeechPadMs: 400,
+      minSpeechMs: 250,
+      startOnLoad: true,
+      onSpeechStart: () => { if (ecouteActive()) debutParoleHumaine(); },
+      onVADMisfire: () => { journal('son', { silero: true, raison: 'trop court' }); finTranscription('', true); },
+      onSpeechEnd: (audio) => {
+        const duree = Math.round(audio.length / 16);
+        if (!ecouteActive()) return;
+        const tropLongEnVeille = etat === 'veille' && duree > 9000;
+        journal('son', { silero: true, duree_ms: duree, envoye: !tropLongEnVeille, etat });
+        if (tropLongEnVeille) return finTranscription('', true);
+        envoyerATranscrire([audio]);
+      },
+    });
+    silero = true;
+    journal('ecoute', { moteur: 'silero' });
+    return true;
+  } catch (e) {
+    console.warn('Silero VAD indisponible', e);
+    journal('ecoute', { moteur: 'seuil de volume', erreur: String(e && e.message || e) });
+    return false;
+  }
+}
+function ecouteActive() {
+  return !(etat === 'off' || etat === 'muet' || (etat === 'veille' && !cfg.reveilVocal));
+}
+
+async function ouvrirCapture() {
+  if (!audioCtx || !fluxMicro) return false;
+  if (await ouvrirSilero()) { vadSeuil.actif = false; return true; }
+  try {
+    await audioCtx.audioWorklet.addModule('capture.js');
+    const noeud = new AudioWorkletNode(audioCtx, 'capture-bob');
+    audioCtx.createMediaStreamSource(fluxMicro).connect(noeud);
+    const muet = audioCtx.createGain();
+    muet.gain.value = 0;
+    noeud.connect(muet).connect(audioCtx.destination);
+    noeud.port.onmessage = (e) => paquetMicro(e.data);
+    vadSeuil.actif = true;
+    return true;
+  } catch (e) {
+    console.warn('Capture impossible', e);
+    return false;
+  }
+}
+
+function paquetMicro(p) {
+  if (!vadSeuil.actif || etat === 'off' || etat === 'muet' || (etat === 'veille' && !cfg.reveilVocal)) { vadSeuil.parle = false; return; }
+  let s = 0;
+  for (let i = 0; i < p.length; i++) s += p[i] * p[i];
+  const rms = Math.sqrt(s / p.length);
+  // Quand Jarvis parle, une partie de sa voix revient dans le micro : on monte le seuil
+  const sortieBob = sourceCourante ? Math.max(0, niveauSortie()) / 3.5 : 0;
+  vadSeuil.sortie += (sortieBob - vadSeuil.sortie) * 0.3;
+  const seuil = Math.max(0.015, vadSeuil.bruit * 3) + 0.4 * vadSeuil.sortie;
+
+  if (!vadSeuil.parle) {
+    vadSeuil.preroll.push(p);
+    if (vadSeuil.preroll.length > 15) vadSeuil.preroll.shift(); // garde 300 ms avant le début
+    if (rms > seuil) vadSeuil.voix++;
+    else { vadSeuil.voix = 0; if (!sourceCourante) vadSeuil.bruit = Math.min(0.05, vadSeuil.bruit * 0.995 + rms * 0.005); }
+    if (vadSeuil.voix >= 5) {
+      vadSeuil.parle = true;
+      vadSeuil.paquets = vadSeuil.preroll.slice();
+      vadSeuil.preroll = [];
+      vadSeuil.silence = 0;
+      vadSeuil.voises = vadSeuil.voix;
+      vadSeuil.pic = rms;
+      debutParoleHumaine();
+    }
+    return;
+  }
+  vadSeuil.paquets.push(p);
+  if (rms > seuil) vadSeuil.voises++;
+  vadSeuil.pic = Math.max(vadSeuil.pic, rms);
+  if (rms < seuil * 0.8) vadSeuil.silence += 20; else vadSeuil.silence = 0;
+  const duree = vadSeuil.paquets.length * 20;
+  if (vadSeuil.silence >= (Number(cfg.silenceFinMs) || 700) || duree >= 20000) {
+    vadSeuil.parle = false;
+    const paquets = vadSeuil.paquets;
+    vadSeuil.paquets = [];
+    const voixMs = vadSeuil.voises * 20;
+    // Trop peu de vraie voix (un coup de marteau, un clic) : on n'envoie pas à Whisper
+    // En veille, on cherche juste « Bonjour Jarvis » : un long son (radio, télé, quelqu'un qui jase)
+    // ou une file d'attente pleine ne sont pas envoyés, pour ne pas ralentir Whisper.
+    const tropLongEnVeille = etat === 'veille' && duree > 9000;
+    const fileChargee = etat === 'veille' && transcriptionsEnAttente >= 1;
+    const garder = voixMs >= 300 && !tropLongEnVeille && !fileChargee;
+    journal('son', { duree_ms: duree, voix_ms: voixMs, pic: +vadSeuil.pic.toFixed(3), seuil: +seuil.toFixed(3), envoye: garder,
+      raison: tropLongEnVeille ? 'trop long en veille' : fileChargee ? 'file pleine' : voixMs < 300 ? 'trop court' : '', etat });
+    if (garder) envoyerATranscrire(paquets);
+    else finTranscription('', true);
+  }
+}
+
+function debutParoleHumaine() {
+  if (sourceCourante && (etat === 'parle' || etat === 'reflexion')) baisserVolume();
+  if (etat === 'ecoute') clearTimeout(minuterieEnvoi); // il continue de parler : on attend la suite
+  montrerEntendu('🎙️ J\'écoute…', true);
+}
+
+// Affiche ce que Jarvis a entendu (toujours, même en veille), pour voir la transcription
+let minuterieEntendu = null;
+function montrerEntendu(texte, enCours = false) {
+  const el = $('entendu');
+  el.textContent = texte;
+  el.classList.toggle('en-cours', enCours);
+  el.classList.add('visible');
+  clearTimeout(minuterieEntendu);
+  if (!enCours) minuterieEntendu = setTimeout(() => el.classList.remove('visible'), 7000);
+}
+
+// Les phrases sont transcrites dans l'ordre
+let fileTranscription = Promise.resolve();
+let transcriptionsEnAttente = 0;
+function envoyerATranscrire(paquets) {
+  const wav = versWav(paquets);
+  transcriptionsEnAttente++;
+  fileTranscription = fileTranscription.then(async () => {
+    try {
+      montrerEntendu('… transcription', true);
+      const r = await (await fetch('/api/transcrire', { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav })).json();
+      transcriptionsEnAttente--;
+      finTranscription(r.ok ? r.texte : '', false, r);
+    } catch { transcriptionsEnAttente--; finTranscription(''); }
+  });
+}
+
+function finTranscription(texte, ignore = false, r = null) {
+  texte = (texte || '').trim();
+  if (ignore) $('entendu').classList.remove('visible');
+  else if (texte) montrerEntendu(`Entendu : « ${texte} »`);
+  else montrerEntendu(r && r.rejet ? `Entendu : (ignoré${r.brut ? ' : « ' + r.brut + ' »' : ''})` : 'Entendu : (rien de clair)');
+  if (!texte) { if (volumeBaisse) retablirVolume(); return; }
+  const avant = jetonParole;
+  traiterParole(texte, '');
+  // reconnu comme l'écho de Jarvis ou du bruit : il continue normalement
+  if (volumeBaisse && avant === jetonParole) retablirVolume();
+}
+
+function versWav(paquets) {
+  const n = paquets.reduce((t, p) => t + p.length, 0);
+  const buf = new ArrayBuffer(44 + n * 2);
+  const v = new DataView(buf);
+  const ecrire = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  ecrire(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); ecrire(8, 'WAVE');
+  ecrire(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  ecrire(36, 'data'); v.setUint32(40, n * 2, true);
+  let o = 44;
+  for (const p of paquets) for (let i = 0; i < p.length; i++) {
+    const x = Math.max(-1, Math.min(1, p[i]));
+    v.setInt16(o, x < 0 ? x * 0x8000 : x * 0x7fff, true); o += 2;
+  }
+  return new Blob([buf], { type: 'audio/wav' });
+}
+
+// ---------------------------------------------------------------
+// Reconnaissance vocale (Chrome / Edge)
+// ---------------------------------------------------------------
+const Reco = window.SpeechRecognition || window.webkitSpeechRecognition;
+let reco = null;
+let recoActive = false;
+let recoDoitTourner = false;
+let tamponFinal = '';
+let minuterieEnvoi = null;
+let minuterieFermeture = null;
+let reveilVisuel = false;
+
+function creerReco() {
+  reco = new Reco();
+  reco.lang = cfg.langue || 'fr-CA';
+  reco.continuous = true;
+  reco.interimResults = true;
+  reco.maxAlternatives = 1;
+
+  reco.onstart = () => { recoActive = true; };
+  reco.onend = () => {
+    recoActive = false;
+    if (recoDoitTourner) setTimeout(demarrerReco, 150);
+  };
+  reco.onerror = (e) => {
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+      recoDoitTourner = false;
+      avertir('Le micro est bloqué. Autorise le micro pour ce site dans Chrome (icône à gauche de l\'adresse).');
+    } else if (e.error === 'network') {
+      avertir('La reconnaissance vocale a besoin d\'Internet.');
+    } else if (e.error === 'audio-capture') {
+      avertir('Aucun micro trouvé.');
+    }
+    // 'no-speech' et 'aborted' sont normaux : on redémarre tout seul
+  };
+  reco.onresult = (e) => {
+    let interim = '';
+    let final = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const alt = e.results[i][0];
+      const t = alt.transcript;
+      if (e.results[i].isFinal) {
+        // Mots « fantômes » : une phrase courte dont le navigateur n'est pas sûr = bruit ou écho
+        const conf = typeof alt.confidence === 'number' ? alt.confidence : 0;
+        if (conf > 0 && conf < 0.5 && nbMots(t) <= 3) {
+          journal('fantome', { texte: t, confiance: +conf.toFixed(2), etat });
+          clearTimeout(minuterieAnticipation);
+          // si Jarvis avait déjà commencé à répondre à ces mots-là, on annule
+          if (speculation && normaliser(speculation.texte).endsWith(normaliser(t))) {
+            speculation = null; annulerQuestion(); passerEnEcoute();
+          }
+          continue;
+        }
+        final += t + ' ';
+      } else interim += t + ' ';
+    }
+    if (!final.trim() && !interim.trim()) return;
+    traiterParole(final.trim(), interim.trim());
+  };
+}
+
+function demarrerReco() {
+  if (!reco || recoActive || !recoDoitTourner) return;
+  try { reco.start(); } catch { /* déjà démarré */ }
+}
+function arreterReco() {
+  recoDoitTourner = false;
+  if (reco && recoActive) { try { reco.abort(); } catch {} }
+}
+// Le micro écoute tout le temps une fois Jarvis activé (même quand il réfléchit ou parle)
+function ecouteSelonEtat() {
+  if (etat === 'off' || etat === 'muet' || modeWhisper || (etat === 'veille' && !cfg.reveilVocal)) arreterReco();
+  else { recoDoitTourner = true; demarrerReco(); }
+}
+
+const nbMots = (t) => normaliser(t).split(' ').filter(Boolean).length;
+
+function afficherLui(texte) {
+  $('ligneLui').textContent = texte;
+  $('ligneLui').classList.add('visible');
+}
+
+function traiterParole(final, interim) {
+  // --- Jarvis attend qu'on l'appelle ---
+  if (etat === 'veille' && !cfg.reveilVocal) return; // pas de mot de réveil : on attend le bouton
+  if (etat === 'veille') {
+    if (!reveilVisuel && interim && trouverPhrase(interim, cfg.phraseReveil) !== null) {
+      reveilVisuel = true;
+      orbe.flash = 1;
+    }
+    if (!final) return;
+    const reste = trouverPhrase(final, cfg.phraseReveil);
+    reveilVisuel = false;
+    if (reste === null) return;
+    ouvrirConversation();
+    if (nbMots(reste) >= 2) {
+      tamponFinal = reste;
+      afficherLui(reste);
+      programmerEnvoi(delaiEnvoi());
+    }
+    return;
+  }
+
+  const t = final || interim;
+  if (!t) return;
+
+  // --- Jarvis réfléchit ou parle : est-ce qu'on lui coupe la parole ? ---
+  if (etat === 'reflexion' || etat === 'parle') {
+    if (estEcho(t)) return;                        // c'est sa propre voix dans les haut-parleurs
+    // Question envoyée d'avance : est-ce que la phrase finale est la même ?
+    if (speculation) {
+      const actuelle = (speculation.base + ' ' + t).trim();
+      if (normaliser(actuelle) === normaliser(speculation.texte)) {
+        if (final) { journal('anticipation', { resultat: 'bonne' }); speculation = null; }
+        return; // pareil : Jarvis continue avec la réponse déjà commencée
+      }
+      // Il a continué ou changé sa phrase : on jette le brouillon
+      journal('anticipation', { resultat: 'changée', avant: speculation.texte, apres: actuelle });
+      const base = speculation.base;
+      speculation = null;
+      annulerQuestion();
+      passerEnEcoute();
+      if (final) {
+        if (estPhraseFin(final)) return fermerConversation('phrase de fin : ' + final);
+        tamponFinal = (base + ' ' + final).trim();
+        afficherLui(tamponFinal);
+        programmerEnvoi(delaiEnvoi());
+      } else {
+        tamponBase = base;
+        afficherLui(actuelle);
+      }
+      return;
+    }
+    if (final && estPhraseFin(final)) return fermerConversation('phrase de fin : ' + final);
+    if (estStop(t)) { annulerQuestion(); passerEnEcoute(); return; }
+    if (nbMots(t) < 2 && !final) return;           // un bruit, un « euh »
+
+    // Pendant la réflexion : il précise ou corrige sa question → on garde les deux.
+    // Pendant qu'il parle : c'est une nouvelle question.
+    const base = etat === 'reflexion' ? questionCourante : '';
+    annulerQuestion();
+    passerEnEcoute();
+    tamponBase = base;
+    if (final) {
+      tamponFinal = (base + ' ' + final).trim();
+      afficherLui(tamponFinal);
+      programmerEnvoi(delaiEnvoi());
+    } else {
+      afficherLui((base + ' ' + interim).trim());
+    }
+    $('ligneBob').classList.remove('visible');
+    return;
+  }
+
+  // --- Conversation ouverte : il parle ---
+  if (etat === 'ecoute') {
+    // juste après que Jarvis a parlé, la fin de sa phrase peut encore être entendue
+    if (performance.now() - finParoleT < 3000 && estEcho(t)) return;
+    relancerFermetureAuto();
+    if (interim) {
+      afficherLui((tamponFinal || tamponBase) + ' ' + interim);
+      $('ligneBob').classList.remove('visible');
+      if (minuterieEnvoi) programmerEnvoi(800); // il parle encore : on attend
+      // Envoi anticipé : si ses mots ne changent plus pendant un instant, on commence déjà
+      clearTimeout(minuterieAnticipation);
+      if (!modeWhisper) {
+        const base = tamponFinal || tamponBase;
+        const texte = (base + ' ' + interim).trim();
+        minuterieAnticipation = setTimeout(() => {
+          if (etat !== 'ecoute' || nbMots(texte) < 2 || estPhraseFin(texte)) return;
+          clearTimeout(minuterieEnvoi);
+          speculation = { texte, base };
+          journal('anticipation', { envoyee: texte });
+          poserQuestion(texte, { anticipee: true });
+        }, 650);
+      }
+    }
+    if (final) {
+      clearTimeout(minuterieAnticipation);
+      if (!tamponFinal && tamponBase) tamponFinal = tamponBase;
+      tamponFinal = (tamponFinal + ' ' + final).trim();
+      tamponBase = '';
+      afficherLui(tamponFinal);
+      programmerEnvoi(delaiEnvoi());
+    }
+  }
+}
+let tamponBase = ''; // début de phrase gardé quand il coupe Jarvis pendant la réflexion
+let speculation = null;          // question envoyée avant la fin de sa phrase : { texte, base }
+let minuterieAnticipation = null;
+
+const delaiEnvoi = () => (modeWhisper ? 150 : 100);
+function programmerEnvoi(delai) {
+  clearTimeout(minuterieEnvoi);
+  minuterieEnvoi = setTimeout(() => {
+    minuterieEnvoi = null;
+    const texte = tamponFinal.trim();
+    tamponFinal = '';
+    tamponBase = '';
+    if (!texte) return;
+    if (estPhraseFin(texte)) return fermerConversation('phrase de fin : ' + texte);
+    poserQuestion(texte);
+  }, delai);
+}
+
+function relancerFermetureAuto() {
+  clearTimeout(minuterieFermeture);
+  const s = cfg.reveilVocal ? (Number(cfg.fermetureAutoSec) || 0) : 0;
+  if (s > 0 && etat === 'ecoute') {
+    minuterieFermeture = setTimeout(() => { if (etat === 'ecoute') fermerConversation(`${s} s sans parler`); }, s * 1000);
+  }
+}
+
+// ---------------------------------------------------------------
+// Conversation
+// ---------------------------------------------------------------
+let idQuestion = 0;          // une question annulée ou remplacée ne parle plus
+let questionCourante = '';
+let controleur = null;       // pour annuler la demande en cours
+
+function ouvrirConversation() {
+  carillon(true);
+  orbe.flash = 1;
+  $('ligneLui').classList.remove('visible');
+  $('ligneBob').classList.remove('visible');
+  changerEtat('ecoute');
+  relancerFermetureAuto();
+}
+
+function passerEnEcoute() {
+  changerEtat('ecoute');
+  relancerFermetureAuto();
+}
+
+function annulerQuestion() {
+  idQuestion++;
+  if (controleur) { try { controleur.abort(); } catch {} controleur = null; }
+  arreterParole();
+}
+
+function fermerConversation(raison = '?') {
+  journal('fermeture', { raison });
+  speculation = null;
+  clearTimeout(minuterieAnticipation);
+  annulerQuestion();
+  clearTimeout(minuterieFermeture);
+  clearTimeout(minuterieEnvoi);
+  tamponFinal = '';
+  tamponBase = '';
+  fetch('/api/nouvelle-conversation', { method: 'POST' }).catch(() => {});
+  carillon(false);
+  $('ligneLui').classList.remove('visible');
+  $('ligneBob').classList.remove('visible');
+  changerEtat('veille');
+}
+
+const MESSAGES_ERREUR = {
+  limite: 'Plus de crédits pour l\'instant. Ça va revenir tantôt.',
+  connexion: 'Je suis pas connecté. Il faut refaire la connexion sur l\'ordinateur.',
+  'codex-absent': 'Codex est pas installé sur cet ordinateur.',
+  'claude-absent': 'Claude est pas installé sur cet ordinateur.',
+  reseau: 'J\'ai pas d\'Internet en ce moment.',
+};
+
+async function poserQuestion(texte, { anticipee = false } = {}) {
+  if (!anticipee) speculation = null;
+  clearTimeout(minuterieAnticipation);
+  annulerQuestion();
+  clearTimeout(minuterieFermeture);
+  const maQuestion = idQuestion;
+  questionCourante = texte;
+  controleur = new AbortController();
+  afficherLui(texte);
+  $('ligneBob').textContent = '';
+  $('ligneBob').classList.remove('visible');
+  $('cerveau').textContent = '';
+  $('activite').innerHTML = '';
+  changerEtat('reflexion');
+  commencerParole();
+
+  let dit = '';
+  fermerApres = false;
+  const traiterEvenement = (ev) => {
+    if (maQuestion !== idQuestion) return;
+    if (ev.type === 'attente') {
+      changerEtat('reflexion', 'Je regarde ça…', '');
+      direPhrase(ev.texte, 'attente');
+    } else if (ev.type === 'outil') {
+      montrerActivite(ev);
+    } else if (ev.type === 'action') {
+      executerAction(ev);
+      if (ev.genre === 'youtube' && (ev.liste || []).length) fermerApres = true;
+    } else if (ev.type === 'phrase') {
+      dit = (dit + ' ' + ev.texte).trim();
+      $('ligneBob').textContent = dit;
+      $('ligneBob').classList.add('visible');
+      direPhrase(ev.texte);
+    } else if (ev.type === 'fin') {
+      if (ev.affichage) majEcran(ev.affichage);
+      const r = $('activite').querySelector('.requete');
+      if (r && r.textContent.startsWith('✏️')) r.remove(); // le canvas est prêt
+      if (ev.cerveau) {
+        $('cerveau').textContent = ev.cerveau === 'local' ? `Jarvis · instantané · ${ev.duree} s`
+          : `${ev.cerveau === 'claude' ? 'Claude' : 'ChatGPT'} · ${ev.mode === 'rapide' ? 'rapide' : 'complet'} · ${ev.duree} s`;
+      }
+      if (!ev.ok) {
+        const msg = MESSAGES_ERREUR[ev.erreur] || 'Oups, j\'ai eu un problème. Peux-tu répéter ?';
+        $('ligneBob').textContent = msg;
+        $('ligneBob').classList.add('visible');
+        direPhrase(msg);
+      }
+    }
+  };
+
+  try {
+    const rep = await fetch('/api/demander', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ texte, minuteurs: minuteurs.filter((m) => !m.sonne) }), signal: controleur.signal
+    });
+    const lecteur = rep.body.getReader();
+    const dec = new TextDecoder();
+    let tampon = '';
+    for (;;) {
+      const { value, done } = await lecteur.read();
+      if (done) break;
+      tampon += dec.decode(value, { stream: true });
+      let i;
+      while ((i = tampon.indexOf('\n')) >= 0) {
+        const ligne = tampon.slice(0, i).trim();
+        tampon = tampon.slice(i + 1);
+        if (ligne) { try { traiterEvenement(JSON.parse(ligne)); } catch {} }
+      }
+    }
+  } catch (e) {
+    if (maQuestion !== idQuestion) return; // annulée : normal
+    traiterEvenement({ type: 'fin', ok: false, erreur: 'serveur' });
+  }
+  if (maQuestion !== idQuestion) return;
+  controleur = null;
+  finirParole();
+  await attendreFinParole();
+  if (maQuestion !== idQuestion || !(etat === 'parle' || etat === 'reflexion')) return;
+  // La musique joue : on ferme la conversation pour ne pas transcrire les paroles des chansons
+  if (fermerApres) {
+    // Jarvis se met en pause sans oublier la conversation (le bouton la reprend)
+    journal('veille', { raison: 'musique lancée' });
+    clearTimeout(minuterieFermeture);
+    carillon(false);
+    changerEtat('veille');
+  }
+  else passerEnEcoute();
+}
+
+// Ce que le gros modèle fait pendant qu'il travaille : recherche, sites consultés, canvas
+function montrerActivite(ev) {
+  const zone = $('activite');
+  if (ev.genre === 'recherche' && ev.texte) {
+    let r = zone.querySelector('.requete');
+    if (!r) { r = document.createElement('span'); r.className = 'requete'; zone.prepend(r); }
+    r.textContent = `🔎 ${ev.texte}`;
+  } else if (ev.genre === 'site' && ev.domaine) {
+    if ([...zone.querySelectorAll('.puce-site')].some((p) => p.dataset.d === ev.domaine)) return;
+    const p = document.createElement('span');
+    p.className = 'puce-site';
+    p.dataset.d = ev.domaine;
+    p.innerHTML = `<img alt="" src="https://www.google.com/s2/favicons?domain=${encodeURIComponent(ev.domaine)}&sz=64">${ev.domaine}`;
+    zone.appendChild(p);
+  } else if (ev.genre === 'canvas') {
+    if (!zone.querySelector('.requete')) {
+      const r = document.createElement('span'); r.className = 'requete'; zone.prepend(r);
+    }
+    zone.querySelector('.requete').textContent = '✏️ Je prépare le canvas…';
+  }
+}
+
+// ---------------------------------------------------------------
+// Voix de Jarvis : file de phrases, dites au fur et à mesure
+// ---------------------------------------------------------------
+// Voix locale/en ligne via le serveur ; sinon voix du navigateur.
+let voixLocaleDispo = false;
+let whisperDispo = false;
+let parleNiveau = 0;      // animation quand la voix du navigateur parle
+let jetonParole = 0;      // change à chaque nouvelle parole : les anciennes s'arrêtent
+let sourceCourante = null;
+let sortie = null;        // { gain, analyseur, donnees }
+let texteEnCours = '';    // tout ce que Jarvis dit pour cette réponse (pour reconnaître l'écho)
+let fileParole = [];
+let lectureEnCours = false;
+let fluxFini = true;
+let attenteFin = [];
+let reglagesParole = null;
+
+function preparerSortie() {
+  if (sortie || !audioCtx) return;
+  const gain = audioCtx.createGain();
+  const analyseur = audioCtx.createAnalyser();
+  analyseur.fftSize = 512;
+  gain.connect(analyseur);
+  analyseur.connect(audioCtx.destination);
+  sortie = { gain, analyseur, donnees: new Uint8Array(analyseur.fftSize) };
+}
+
+let finParoleT = 0; // moment où Jarvis a fini de parler (l'écho peut arriver un peu après)
+function arreterParole() {
+  if (lectureEnCours || sourceCourante) finParoleT = performance.now();
+  jetonParole++;
+  speechSynthesis.cancel();
+  if (sourceCourante) { try { sourceCourante.stop(); } catch {} sourceCourante = null; }
+  fileParole = [];
+  lectureEnCours = false;
+  fluxFini = true;
+  parleNiveau = 0;
+  retablirVolume();
+  const a = attenteFin; attenteFin = [];
+  a.forEach((f) => f());
+}
+
+function commencerParole(reglages = null) {
+  arreterParole();
+  texteEnCours = '';
+  fluxFini = false;
+  reglagesParole = reglages;
+}
+
+function sonDe(texte, r) {
+  if (!voixLocaleDispo || !audioCtx || r.voixBob === 'navigateur') return Promise.resolve(null);
+  const demander = (voixBob) => fetch('/api/voix', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ texte, voixBob, vitesse: r.vitesseVoix })
+  })
+    .then((x) => (x.ok ? x.arrayBuffer() : null))
+    .then((b) => (b ? audioCtx.decodeAudioData(b) : null))
+    .catch(() => null);
+  return demander(r.voixBob).then((son) => {
+    // voix en ligne indisponible (pas d'Internet ?) : voix hors ligne
+    if (!son && String(r.voixBob).startsWith('edge:')) return demander('piper:fr_FR-tom-medium:0');
+    return son;
+  });
+}
+
+// Ajoute une phrase : sa voix se prépare tout de suite, elle sera dite à son tour
+function direPhrase(texte, genre = 'reponse') {
+  texte = nettoyerPourVoix(texte);
+  if (!texte) return;
+  const r = reglagesParole || cfg;
+  texteEnCours += ' ' + texte;
+  fileParole.push({ texte, genre, son: sonDe(texte, r), jeton: jetonParole });
+  if (!lectureEnCours) lireFile();
+}
+
+async function lireFile() {
+  lectureEnCours = true;
+  const monJeton = jetonParole;
+  const r = reglagesParole || cfg;
+  while (fileParole.length && monJeton === jetonParole) {
+    const item = fileParole.shift();
+    const tampon = await item.son;
+    if (monJeton !== jetonParole) return;
+    if (etat === 'reflexion' && item.genre === 'reponse') changerEtat('parle');
+    if (tampon) {
+      preparerSortie();
+      await new Promise((fin) => {
+        const src = audioCtx.createBufferSource();
+        src.buffer = tampon;
+        src.connect(sortie.gain);
+        src.onended = () => { if (sourceCourante === src) sourceCourante = null; fin(); };
+        sourceCourante = src;
+        src.start();
+      });
+    } else {
+      await direNavigateur(item.texte, r, monJeton);
+    }
+  }
+  if (monJeton !== jetonParole) return;
+  lectureEnCours = false;
+  finParoleT = performance.now();
+  verifierFinParole();
+}
+
+function direNavigateur(texte, r, monJeton) {
+  return new Promise((resolve) => {
+    if (monJeton !== jetonParole) return resolve();
+    const u = new SpeechSynthesisUtterance(texte);
+    if (voixChoisie) u.voice = voixChoisie;
+    u.lang = voixChoisie ? voixChoisie.lang : (cfg.langue || 'fr-CA');
+    u.rate = Number(r.vitesseVoix) || 1;
+    u.onstart = () => { parleNiveau = 0.6; };
+    u.onboundary = () => { parleNiveau = 0.75 + Math.random() * 0.25; };
+    u.onend = () => { parleNiveau = 0; resolve(); };
+    u.onerror = () => { parleNiveau = 0; resolve(); };
+    speechSynthesis.speak(u);
+  });
+}
+
+function finirParole() { fluxFini = true; verifierFinParole(); }
+function verifierFinParole() {
+  if (fluxFini && !lectureEnCours && !fileParole.length) {
+    const a = attenteFin; attenteFin = [];
+    a.forEach((f) => f());
+  }
+}
+function attendreFinParole() {
+  return new Promise((resolve) => { attenteFin.push(resolve); verifierFinParole(); });
+}
+
+// Dire un texte complet (tests, messages)
+async function parler(texte, { reglages = null } = {}) {
+  commencerParole(reglages);
+  for (const p of decouper(texte)) direPhrase(p);
+  finirParole();
+  await attendreFinParole();
+}
+
+function decouper(texte) {
+  return texte.match(/[^.!?;\n]+[.!?;]*|\n/g)?.map((s) => s.trim()).filter((s) => /[a-z0-9]/i.test(s)) || [texte];
+}
+
+function nettoyerPourVoix(t) {
+  return (t || '')
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\[\s*GROS\s*\]/gi, '')
+    .replace(/\[\s*(MUSIQUE|VID[EÉ]O|LECTEUR|MINUTEUR|RAPPEL|ANNULER)[^\]]*\]/gi, '')
+    .replace(/[*_#>]+/g, '')
+    .replace(/^\s*[-•]\s+/gm, '')
+    .replace(/\n{2,}/g, '\n')
+    .trim();
+}
+
+function niveauSortie() {
+  if (!sortie || !sourceCourante) return -1;
+  sortie.analyseur.getByteTimeDomainData(sortie.donnees);
+  let s = 0;
+  for (let i = 0; i < sortie.donnees.length; i++) { const v = (sortie.donnees[i] - 128) / 128; s += v * v; }
+  return Math.min(1, Math.sqrt(s / sortie.donnees.length) * 3.5);
+}
+
+// ---------------------------------------------------------------
+// Couper Jarvis tout de suite : dès qu'on entend quelqu'un parler par-dessus,
+// sa voix baisse ; si les mots reconnus ne sont pas son écho, il se tait.
+// ---------------------------------------------------------------
+let tempsVoixHumaine = 0;
+let volumeBaisse = false;
+let momentBaisse = 0;
+let sortieLissee = 0;
+
+function baisserVolume() {
+  if (!sortie || volumeBaisse) return;
+  volumeBaisse = true;
+  momentBaisse = performance.now();
+  sortie.gain.gain.setTargetAtTime(0.15, audioCtx.currentTime, 0.03);
+}
+function retablirVolume() {
+  if (!sortie || !volumeBaisse) return;
+  volumeBaisse = false;
+  sortie.gain.gain.setTargetAtTime(1, audioCtx.currentTime, 0.08);
+}
+function surveillerInterruption(dt) {
+  if (modeWhisper) return; // avec Whisper, c'est la détection de voix qui baisse le volume
+  const bobParle = !!sourceCourante;
+  const s = bobParle ? Math.max(0, niveauSortie()) : 0;
+  sortieLissee += (s - sortieLissee) * Math.min(1, dt * 10);
+  if (!bobParle) { tempsVoixHumaine = 0; if (volumeBaisse) retablirVolume(); return; }
+  // Le micro annule déjà l'écho ; ce qui reste de la voix de Jarvis monte avec son volume
+  const seuil = 0.16 + 0.6 * sortieLissee;
+  if (niveauMicro > seuil) tempsVoixHumaine += dt; else tempsVoixHumaine = Math.max(0, tempsVoixHumaine - dt * 2);
+  if (tempsVoixHumaine > 0.15) baisserVolume();
+  // fausse alerte (pas de mots reconnus) : on remonte le volume
+  if (volumeBaisse && performance.now() - momentBaisse > 1600 && tempsVoixHumaine === 0) retablirVolume();
+}
+
+function listerVoix() {
+  const toutes = speechSynthesis.getVoices();
+  const fr = toutes.filter((v) => v.lang && v.lang.toLowerCase().startsWith('fr'));
+  return fr.length ? fr : toutes;
+}
+function choisirVoix() {
+  const voix = listerVoix();
+  voixChoisie =
+    voix.find((v) => v.name === cfg.voix) ||
+    voix.find((v) => v.lang === 'fr-CA' && /natural|neural|premium|enhanced|amélioré/i.test(v.name)) ||
+    voix.find((v) => v.lang === 'fr-CA') ||
+    voix.find((v) => v.lang && v.lang.startsWith('fr')) ||
+    null;
+}
+speechSynthesis.onvoiceschanged = () => { if (cfg) { choisirVoix(); remplirVoix(); } };
+
+// ---------------------------------------------------------------
+// Musique et vidéos (YouTube) — le son baisse quand on parle à Jarvis
+// ---------------------------------------------------------------
+let fermerApres = false;
+const lecteur = { yt: null, pret: false, liste: [], i: 0, requete: '', volume: 70, applique: -1 };
+let promesseApiYT = null;
+function chargerApiYT() {
+  if (window.YT && window.YT.Player) return Promise.resolve();
+  if (!promesseApiYT) {
+    promesseApiYT = new Promise((ok, ko) => {
+      window.onYouTubeIframeAPIReady = () => ok();
+      const sc = document.createElement('script');
+      sc.src = 'https://www.youtube.com/iframe_api';
+      sc.onerror = () => { promesseApiYT = null; ko(new Error('api')); };
+      document.head.appendChild(sc);
+      setTimeout(() => ko(new Error('délai')), 12000);
+    });
+  }
+  return promesseApiYT;
+}
+function ouvrirSurYoutube(requete) {
+  journal('youtube.navigateur', { requete });
+  fetch('/api/ouvrir', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'https://www.youtube.com/results?search_query=' + encodeURIComponent(requete) }) }).catch(() => {});
+}
+async function jouerYoutube(ev) {
+  lecteur.liste = ev.liste || [];
+  lecteur.i = 0;
+  lecteur.requete = ev.requete || '';
+  if (!lecteur.liste.length) return ouvrirSurYoutube(lecteur.requete);
+  $('lecteur').classList.toggle('grand', ev.mode === 'grand');
+  $('lecteurTitre').textContent = lecteur.requete;
+  $('lecteur').hidden = false;
+  try { await chargerApiYT(); } catch { arreterLecteur(); return ouvrirSurYoutube(lecteur.requete); }
+  chargerVideo();
+}
+function chargerVideo() {
+  const v = lecteur.liste[lecteur.i];
+  if (!v) { arreterLecteur(); return ouvrirSurYoutube(lecteur.requete); } // aucune ne se laisse intégrer
+  $('lecteurTitre').textContent = v.titre || lecteur.requete;
+  journal('youtube', { id: v.id, titre: v.titre, essai: lecteur.i });
+  if (lecteur.yt && lecteur.pret) { lecteur.yt.loadVideoById(v.id); return; }
+  if (!$('lecteurVideo')) { const d = document.createElement('div'); d.id = 'lecteurVideo'; $('lecteurCorps').appendChild(d); }
+  lecteur.yt = new YT.Player('lecteurVideo', {
+    videoId: v.id, width: '100%', height: '100%',
+    playerVars: { autoplay: 1, rel: 0, playsinline: 1, origin: location.origin },
+    events: {
+      onReady: (e) => { lecteur.pret = true; lecteur.applique = -1; ajusterVolumeLecteur(); e.target.playVideo(); },
+      onError: () => { lecteur.i++; chargerVideo(); }, // vidéo qui refuse d'être intégrée : la suivante
+      onStateChange: (e) => { $('btnLecteurPause').textContent = e.data === 1 ? '⏸' : '▶'; },
+    },
+  });
+}
+function arreterLecteur() {
+  try { if (lecteur.yt) lecteur.yt.destroy(); } catch {}
+  lecteur.yt = null; lecteur.pret = false;
+  $('lecteur').hidden = true;
+  $('lecteur').classList.remove('grand');
+  $('lecteurCorps').innerHTML = '<div id="lecteurVideo"></div>';
+}
+function ajusterVolumeLecteur() {
+  if (!lecteur.yt || !lecteur.pret || !lecteur.yt.setVolume) return;
+  const occupe = etat === 'ecoute' || etat === 'reflexion' || etat === 'parle' || !!sourceCourante || lectureEnCours;
+  const v = occupe ? Math.min(12, lecteur.volume) : lecteur.volume;
+  if (v !== lecteur.applique) { lecteur.applique = v; try { lecteur.yt.setVolume(v); } catch {} }
+}
+setInterval(ajusterVolumeLecteur, 300);
+function commandeLecteur(c) {
+  if (c === 'stop') return arreterLecteur();
+  if (!lecteur.yt || !lecteur.pret) return;
+  if (c === 'pause') lecteur.yt.pauseVideo();
+  else if (c === 'reprendre') lecteur.yt.playVideo();
+  else if (c === 'plus fort') lecteur.volume = Math.min(100, lecteur.volume + 20);
+  else if (c === 'moins fort') lecteur.volume = Math.max(10, lecteur.volume - 20);
+  lecteur.applique = -1;
+  ajusterVolumeLecteur();
+}
+$('btnLecteurFermer').onclick = () => arreterLecteur();
+$('btnLecteurTaille').onclick = () => $('lecteur').classList.toggle('grand');
+$('btnLecteurPause').onclick = () => {
+  if (!lecteur.yt || !lecteur.pret) return;
+  if (lecteur.yt.getPlayerState() === 1) lecteur.yt.pauseVideo(); else lecteur.yt.playVideo();
+};
+
+// ---------------------------------------------------------------
+// Minuteurs et rappels — restent même si la page est rechargée
+// ---------------------------------------------------------------
+let minuteurs = [];
+function sauverMinuteurs() { try { localStorage.setItem('jarvis-minuteurs', JSON.stringify(minuteurs)); } catch {} }
+try { minuteurs = JSON.parse(localStorage.getItem('jarvis-minuteurs') || '[]').filter((m) => m.fin > Date.now() - 60000); } catch { minuteurs = []; }
+function ajouterMinuteur(fin, libelle, genre) {
+  const id = (genre === 'rappel' ? 'r' : 'm') + Math.random().toString(36).slice(2, 6); // court : Jarvis s'en sert pour corriger
+  minuteurs.push({ id, fin, libelle: libelle || '', genre });
+  sauverMinuteurs();
+  dessinerMinuteurs();
+}
+function enleverMinuteur(id) {
+  minuteurs = minuteurs.filter((m) => m.id !== id);
+  sauverMinuteurs();
+  dessinerMinuteurs();
+}
+function texteRestant(ms) {
+  const s = Math.max(0, Math.ceil(ms / 1000));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  const d = (n) => String(n).padStart(2, '0');
+  return h ? `${h}:${d(m)}:${d(sec)}` : `${m}:${d(sec)}`;
+}
+function dessinerMinuteurs() {
+  const zone = $('minuteurs');
+  zone.innerHTML = '';
+  for (const m of minuteurs) {
+    const el = document.createElement('div');
+    el.className = 'minuteur' + (m.sonne ? ' sonne' : '');
+    el.dataset.id = m.id;
+    const icone = m.genre === 'rappel' ? '🔔' : '⏱';
+    const autreJour = new Date(m.fin).toDateString() !== new Date().toDateString();
+    const temps = m.genre === 'rappel' && !m.sonne
+      ? (autreJour ? new Date(m.fin).toLocaleDateString('fr-CA', { weekday: 'short' }) + ' ' : '') +
+        new Date(m.fin).toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' })
+      : (m.sonne ? 'Terminé' : texteRestant(m.fin - Date.now()));
+    el.innerHTML = `<span>${icone}</span>${m.libelle ? '<span class="nom"></span>' : ''}<span class="temps">${temps}</span><button title="Enlever">✕</button>`;
+    if (m.libelle) el.querySelector('.nom').textContent = m.libelle;
+    el.querySelector('button').onclick = () => enleverMinuteur(m.id);
+    zone.appendChild(el);
+  }
+}
+function bip() {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const t0 = audioCtx.currentTime;
+    for (let i = 0; i < 6; i++) {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.type = 'sine'; o.frequency.value = i % 2 ? 1320 : 990;
+      const t = t0 + Math.floor(i / 2) * 0.55 + (i % 2) * 0.16;
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(0.35, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.14);
+      o.connect(g).connect(audioCtx.destination);
+      o.start(t); o.stop(t + 0.16);
+    }
+  } catch {}
+}
+function sonnerMinuteur(m) {
+  m.sonne = true;
+  sauverMinuteurs();
+  dessinerMinuteurs();
+  journal('minuteur.fini', { libelle: m.libelle, genre: m.genre });
+  bip();
+  const texte = m.genre === 'rappel'
+    ? `Rappel : ${m.libelle || 'c\'est l\'heure'}.`
+    : `Le minuteur${m.libelle ? ' pour ' + m.libelle : ''} est fini.`;
+  setTimeout(() => {
+    if (lectureEnCours || etat === 'reflexion') direPhrase(texte, 'attente');
+    else parler(texte);
+  }, 1800);
+  setTimeout(() => enleverMinuteur(m.id), 60000); // la pastille orange reste une minute
+}
+setInterval(() => {
+  const maintenant = Date.now();
+  for (const m of minuteurs) if (!m.sonne && m.fin <= maintenant) sonnerMinuteur(m);
+  for (const el of $('minuteurs').querySelectorAll('.minuteur')) {
+    const m = minuteurs.find((x) => x.id === el.dataset.id);
+    if (m && !m.sonne && m.genre !== 'rappel') el.querySelector('.temps').textContent = texteRestant(m.fin - maintenant);
+  }
+}, 250);
+dessinerMinuteurs();
+
+// Ce que Jarvis demande de faire (musique, minuteur, rappel)
+function executerAction(ev) {
+  journal('action', { genre: ev.genre, commande: ev.commande, requete: ev.requete, nb: (ev.liste || []).length });
+  if (ev.genre === 'youtube') jouerYoutube(ev);
+  else if (ev.genre === 'lecteur') commandeLecteur(ev.commande);
+  else if (ev.genre === 'minuteur') {
+    if (ev.stop) {
+      const dernier = [...minuteurs].reverse().find((m) => m.genre === 'minuteur');
+      if (dernier) enleverMinuteur(dernier.id);
+    } else if (ev.secondes > 0) ajouterMinuteur(Date.now() + ev.secondes * 1000, ev.libelle, 'minuteur');
+  } else if (ev.genre === 'rappel' && ev.heure) {
+    const [h, mi] = ev.heure.split(':').map(Number);
+    const d = ev.date ? new Date(`${ev.date}T00:00:00`) : new Date();
+    d.setHours(h, mi, 0, 0);
+    if (!ev.date && d.getTime() < Date.now()) d.setDate(d.getDate() + 1);
+    ajouterMinuteur(d.getTime(), ev.texte, 'rappel');
+  } else if (ev.genre === 'annuler' && ev.id) {
+    enleverMinuteur(ev.id);
+  }
+}
+
+// ---------------------------------------------------------------
+// Écran (diagrammes, documents)
+// ---------------------------------------------------------------
+let ecranVisible = false;
+let versionEcran = 0;
+let fichierAffiche = '';
+let listeCanvas = [];
+
+function titreDe(f) { return f.replace(/\.[a-z0-9]+$/i, '').replace(/[-_]+/g, ' '); }
+
+let ongletSpecial = null; // { cle, titre } : une conversation ou la mémoire ouverte dans le canvas
+function afficherDansCanvas(fichier, version, url = null, titre = null) {
+  fichierAffiche = fichier;
+  ongletSpecial = url ? { cle: fichier, titre } : null;
+  $('ecranCadre').src = url || ('/ecran/' + encodeURIComponent(fichier) + '?v=' + (version || Date.now()));
+  $('ecran').hidden = false;
+  ecranVisible = true;
+  document.body.classList.add('avec-ecran');
+  dessinerOnglets();
+}
+function dessinerOnglets() {
+  const zone = $('onglets');
+  zone.innerHTML = '';
+  let liste = listeCanvas.length ? listeCanvas.slice() : (fichierAffiche && !ongletSpecial ? [{ fichier: fichierAffiche }] : []);
+  if (ongletSpecial) liste = [{ fichier: ongletSpecial.cle, titre: ongletSpecial.titre, special: true }, ...liste];
+  for (const it of liste) {
+    const b = document.createElement('button');
+    b.className = 'onglet' + (it.fichier === fichierAffiche ? ' actif' : '');
+    b.textContent = it.titre || titreDe(it.fichier);
+    if (it.special) { b.onclick = () => {}; zone.appendChild(b); continue; }
+    b.title = it.fichier;
+    b.onclick = () => afficherDansCanvas(it.fichier, it.date);
+    zone.appendChild(b);
+  }
+}
+// Le serveur dit ce que Jarvis veut montrer ; un nouveau contenu ouvre le canvas tout seul
+function majEcran(a) {
+  if (!a) return;
+  listeCanvas = a.liste || [];
+  if (a.fichier && a.version !== versionEcran) {
+    versionEcran = a.version;
+    afficherDansCanvas(a.fichier, a.version);
+  } else if (ecranVisible) {
+    dessinerOnglets();
+  }
+}
+function cacherEcran() {
+  $('ecran').hidden = true;
+  ecranVisible = false;
+  document.body.classList.remove('avec-ecran', 'canvas-plein');
+}
+setInterval(async () => {
+  try { majEcran(await (await fetch('/api/ecran')).json()); } catch {}
+}, 2000);
+$('btnFermerEcran').onclick = () => cacherEcran();
+$('btnAgrandir').onclick = () => document.body.classList.toggle('canvas-plein');
+
+// Glisser la séparation pour élargir ou rétrécir le canvas
+(() => {
+  const racine = document.documentElement;
+  try { const l = localStorage.getItem('bob-largeur-canvas'); if (l) racine.style.setProperty('--largeur-canvas', l); } catch {}
+  $('poignee').addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    document.body.classList.add('redimension');
+    const bouger = (ev) => {
+      const vw = Math.min(80, Math.max(30, ((window.innerWidth - ev.clientX) / window.innerWidth) * 100));
+      racine.style.setProperty('--largeur-canvas', vw.toFixed(1) + 'vw');
+    };
+    const lacher = () => {
+      document.body.classList.remove('redimension');
+      window.removeEventListener('pointermove', bouger);
+      window.removeEventListener('pointerup', lacher);
+      try { localStorage.setItem('bob-largeur-canvas', racine.style.getPropertyValue('--largeur-canvas')); } catch {}
+    };
+    window.addEventListener('pointermove', bouger);
+    window.addEventListener('pointerup', lacher);
+  });
+})();
+
+// ---------------------------------------------------------------
+// Historique des conversations et mémoire
+// ---------------------------------------------------------------
+async function ouvrirHistorique() {
+  const zone = $('listeConversations');
+  zone.innerHTML = '<div class="vide">Chargement…</div>';
+  $('voileHistorique').hidden = false;
+  let liste = [];
+  try { liste = (await (await fetch('/api/conversations')).json()).conversations || []; } catch {}
+  zone.innerHTML = liste.length ? '' : '<div class="vide">Aucune conversation encore. Elles apparaîtront ici après ta première conversation avec Jarvis.</div>';
+  for (const c of liste) {
+    const ligne = document.createElement('div');
+    ligne.className = 'conv';
+    ligne.innerHTML = `<div class="conv-texte"><div class="conv-titre"></div><div class="conv-date"></div></div>
+      <button class="secondaire voir">Voir</button><button class="primaire reprendre">Reprendre</button>`;
+    ligne.querySelector('.conv-titre').textContent = c.titre;
+    ligne.querySelector('.conv-date').textContent = c.date;
+    ligne.querySelector('.voir').onclick = () => {
+      $('voileHistorique').hidden = true;
+      afficherDansCanvas('conv:' + c.fichier, 0, '/conversations/' + encodeURIComponent(c.fichier), '💬 ' + c.titre.slice(0, 30));
+    };
+    ligne.querySelector('.reprendre').onclick = async () => {
+      $('voileHistorique').hidden = true;
+      const r = await (await fetch('/api/conversations/reprendre', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fichier: c.fichier })
+      })).json();
+      if (!r.ok) return avertir('Impossible de reprendre cette conversation.');
+      if (etat === 'off') await activer();
+      if (etat === 'veille' || etat === 'muet') ouvrirConversation();
+      afficherLui(`On reprend : « ${r.titre} »`);
+    };
+    zone.appendChild(ligne);
+  }
+}
+$('btnHistorique').onclick = ouvrirHistorique;
+$('btnFermerHistorique').onclick = () => ($('voileHistorique').hidden = true);
+$('btnMemoire').onclick = () => {
+  $('voileHistorique').hidden = true;
+  afficherDansCanvas('memoire', 0, '/memoire?v=' + Date.now(), '🧠 Mémoire de Jarvis');
+};
+$('btnCanvas').onclick = async () => {
+  if (ecranVisible) return cacherEcran();
+  try {
+    const a = await (await fetch('/api/ecran')).json();
+    listeCanvas = a.liste || [];
+    const f = fichierAffiche || a.fichier || (listeCanvas[0] && listeCanvas[0].fichier);
+    if (f) afficherDansCanvas(f);
+    else avertir('Le canvas est vide. Demande à Jarvis de te montrer quelque chose.');
+  } catch {}
+};
+
+// ---------------------------------------------------------------
+// Boutons
+// ---------------------------------------------------------------
+async function activer() {
+  if (!Reco && !whisperDispo) {
+    avertir('Ce navigateur ne fait pas la reconnaissance vocale. Ouvre Jarvis dans Google Chrome (ou Edge).');
+    return;
+  }
+  try {
+    await ouvrirMicro();
+  } catch {
+    avertir('Impossible d\'ouvrir le micro. Autorise-le dans Chrome.');
+    return;
+  }
+  modeWhisper = false;
+  if (whisperDispo && cfg.reconnaissance !== 'navigateur') modeWhisper = await ouvrirCapture();
+  if (!modeWhisper && !reco) creerReco();
+  choisirVoix();
+  preparerSortie();
+  if (cfg.reveilVocal) changerEtat('veille');
+  else ouvrirConversation();
+}
+
+// Deux boutons clairs, qui changent selon ce que Jarvis fait
+const ICONES = {
+  power: '<path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/>',
+  micro: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/>',
+  microCoupe: '<path d="M3 3l18 18"/><path d="M9 9v2a3 3 0 0 0 5.1 2.1M15 10V6a3 3 0 0 0-5.7-1.3"/><path d="M18.5 11a6.5 6.5 0 0 1-1.2 3.8M5.5 11a6.5 6.5 0 0 0 10.3 5.3M12 17.5V21"/>',
+  stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="2"/>',
+  fin: '<path d="M6 6l12 12M18 6L6 18"/>',
+};
+function bouton(id, b) {
+  const el = $(id);
+  if (!b) { el.hidden = true; el.onclick = null; return; }
+  el.hidden = false;
+  el.className = 'bouton' + (b.style ? ' ' + b.style : '');
+  el.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONES[b.icone]}</svg><span>${b.texte}</span>`;
+  el.onclick = b.action;
+}
+const arreterBob = () => { speculation = null; annulerQuestion(); passerEnEcoute(); };
+const terminer = () => fermerConversation('bouton Terminer');
+function couperMicro() {
+  if (['ecoute', 'reflexion', 'parle'].includes(etat)) fermerConversation('bouton Couper le micro');
+  vadSeuil.parle = false;
+  changerEtat('muet');
+}
+function majBoutons() {
+  const B = {
+    activer: { icone: 'power', texte: 'Activer Jarvis', style: 'primaire', action: () => activer() },
+    parler: { icone: 'micro', texte: 'Parler à Jarvis', style: 'primaire', action: () => ouvrirConversation() },
+    couper: { icone: 'microCoupe', texte: 'Couper le micro', action: couperMicro },
+    arreter: { icone: 'stop', texte: 'Arrêter Jarvis', style: 'primaire', action: arreterBob },
+    terminer: { icone: 'fin', texte: 'Terminer la conversation', style: 'danger', action: terminer },
+    rallumer: { icone: 'micro', texte: 'Rallumer le micro', style: 'primaire', action: () => changerEtat('veille') },
+  };
+  const choix = {
+    off: [B.activer, null],
+    veille: [B.parler, B.couper],
+    ecoute: [B.terminer, B.couper],
+    reflexion: [B.arreter, B.terminer],
+    parle: [B.arreter, B.terminer],
+    muet: [B.rallumer, null],
+  }[etat] || [null, null];
+  bouton('btnA', choix[0]);
+  bouton('btnB', choix[1]);
+}
+$('btnClavier').onclick = () => {
+  const f = $('formTexte');
+  f.hidden = !f.hidden;
+  if (!f.hidden) $('champTexte').focus();
+};
+$('champTexte').onkeydown = (e) => { if (e.key === 'Escape') $('formTexte').hidden = true; };
+$('formTexte').onsubmit = (e) => {
+  e.preventDefault();
+  const t = $('champTexte').value.trim();
+  if (!t) return;
+  $('champTexte').value = '';
+  $('formTexte').hidden = true;
+  if (etat === 'off' || etat === 'veille') ouvrirConversation();
+  if (estPhraseFin(t)) return fermerConversation('phrase de fin (clavier)');
+  preparerSortie();
+  poserQuestion(t);
+};
+
+function avertir(msg) {
+  const a = $('avertissement');
+  a.textContent = msg;
+  a.hidden = false;
+  clearTimeout(avertir.t);
+  avertir.t = setTimeout(() => (a.hidden = true), 8000);
+}
+
+// ---------------------------------------------------------------
+// Réglages
+// ---------------------------------------------------------------
+function remplirVoix() {
+  const sel = $('choixVoix');
+  const voix = listerVoix();
+  sel.innerHTML = '<option value="">Automatique (français canadien)</option>' +
+    voix.map((v) => `<option value="${v.name.replace(/"/g, '&quot;')}">${v.name} — ${v.lang}</option>`).join('');
+  sel.value = cfg.voix || '';
+}
+$('btnReglages').onclick = () => {
+  const f = $('formReglages');
+  remplirVoix();
+  for (const k of ['nom', 'ville', 'phraseReveil', 'phraseFin', 'voixBob', 'cerveau', 'modeleClaude', 'modeVitesse', 'reconnaissance', 'sttModele', 'silenceFinMs', 'vocabulaire', 'langueEcoute', 'vitesseVoix', 'fermetureAutoSec', 'reflexion', 'modele']) {
+    f.elements[k].value = cfg[k];
+  }
+  f.elements.voix.value = cfg.voix || '';
+  f.elements.reveilVocal.checked = !!cfg.reveilVocal;
+  f.elements.dossiers.value = (cfg.dossiers || []).join('\n');
+  $('voile').hidden = false;
+};
+$('btnAnnuler').onclick = () => ($('voile').hidden = true);
+$('btnTesterVoix').onclick = async () => {
+  const f = $('formReglages');
+  if (!audioCtx) { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); }
+  if (audioCtx.state === 'suspended') await audioCtx.resume();
+  const ancienne = cfg.voix;
+  cfg.voix = f.elements.voix.value;
+  choisirVoix();
+  const reglages = { voixBob: f.elements.voixBob.value, vitesseVoix: Number(f.elements.vitesseVoix.value) || 1 };
+  preparerSortie();
+  await parler('37 fois 22, ça donne 814. Une planche de 8 pieds, c\'est 2 mètres 44.', { reglages });
+  cfg.voix = ancienne;
+  choisirVoix();
+};
+$('formReglages').onsubmit = async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const corps = {
+    nom: f.elements.nom.value.trim(),
+    ville: f.elements.ville.value.trim(),
+    phraseReveil: f.elements.phraseReveil.value.trim(),
+    phraseFin: f.elements.phraseFin.value.trim(),
+    voix: f.elements.voix.value,
+    voixBob: f.elements.voixBob.value,
+    cerveau: f.elements.cerveau.value,
+    modeleClaude: f.elements.modeleClaude.value,
+    modeVitesse: f.elements.modeVitesse.value,
+    reconnaissance: f.elements.reconnaissance.value,
+    sttModele: f.elements.sttModele.value,
+    silenceFinMs: Number(f.elements.silenceFinMs.value) || 700,
+    vocabulaire: f.elements.vocabulaire.value.trim(),
+    reveilVocal: f.elements.reveilVocal.checked,
+    langueEcoute: f.elements.langueEcoute.value,
+    vitesseVoix: Number(f.elements.vitesseVoix.value) || 1,
+    fermetureAutoSec: Number(f.elements.fermetureAutoSec.value) || 0,
+    reflexion: f.elements.reflexion.value,
+    modele: f.elements.modele.value.trim(),
+    dossiers: f.elements.dossiers.value.split('\n').map((s) => s.trim()).filter(Boolean),
+  };
+  const r = await fetch('/api/config', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(corps)
+  });
+  const ancienneEcoute = cfg.reconnaissance;
+  cfg = await r.json();
+  if (cfg.reconnaissance !== ancienneEcoute) return location.reload(); // changer d'écoute demande de recharger
+  $('nom').textContent = cfg.nom;
+  choisirVoix();
+  $('voile').hidden = true;
+  changerEtat(etat); // rafraîchir les textes
+};
+
+// ---------------------------------------------------------------
+// Vague vocale (canvas) — rubans colorés superposés
+// ---------------------------------------------------------------
+const orbe = { niveau: 0, flash: 0 }; // niveau sonore lissé + éclat au réveil
+
+const RUBANS = [
+  { couleur: [25, 211, 255],  amp: 1.00, larg: 0.34, freq: 2.2, vit: 1.6, derive: 0.9, graine: 0.0 },
+  { couleur: [44, 107, 255],  amp: 0.85, larg: 0.42, freq: 1.7, vit: -1.2, derive: 0.6, graine: 1.7 },
+  { couleur: [138, 60, 255],  amp: 0.95, larg: 0.30, freq: 2.6, vit: 1.9, derive: 1.1, graine: 3.1 },
+  { couleur: [255, 79, 216],  amp: 0.75, larg: 0.26, freq: 3.0, vit: -2.1, derive: 1.3, graine: 4.4 },
+  { couleur: [46, 240, 200],  amp: 0.60, larg: 0.22, freq: 2.0, vit: 1.3, derive: 0.8, graine: 5.6 },
+];
+
+const vague = { canvas: $('vague'), ctx: $('vague').getContext('2d'), amp: 0.02, alpha: 0.4, temps: 0 };
+
+function ajusterCanvas(c) {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const r = c.getBoundingClientRect();
+  if (c.width !== Math.round(r.width * dpr) || c.height !== Math.round(r.height * dpr)) {
+    c.width = Math.round(r.width * dpr);
+    c.height = Math.round(r.height * dpr);
+  }
+  return dpr;
+}
+
+function dessinerVague(dt, temps) {
+  const { canvas, ctx } = vague;
+  const dpr = ajusterCanvas(canvas);
+  const W = canvas.width, H = canvas.height, cy = H / 2;
+
+  // niveau selon l'état
+  let cible = 0.02, alpha = 0.9, vitesse = 1;
+  if (etat === 'off')       { cible = 0.015; alpha = 0.35; vitesse = 0.3; }
+  if (etat === 'veille')    { cible = 0.04 + niveauMicro * 0.35; alpha = 0.7; vitesse = 0.6; }
+  if (etat === 'ecoute')    { cible = 0.10 + niveauMicro * 1.1; alpha = 1; vitesse = 1.2; }
+  if (etat === 'reflexion' && !sourceCourante) { cible = 0.22 + 0.08 * Math.sin(temps * 2.5); alpha = 0.95; vitesse = 2.6; }
+  if (etat === 'parle' || (etat === 'reflexion' && sourceCourante)) {
+    const sortie = niveauSortie();
+    if (sortie >= 0) {
+      cible = 0.12 + sortie * 1.1;
+    } else {
+      parleNiveau *= 0.985;
+      cible = 0.25 + Math.max(0.3, parleNiveau) * 0.6 * (0.55 + 0.45 * Math.abs(Math.sin(temps * 8.7) * Math.sin(temps * 4.9)));
+    }
+    alpha = 1; vitesse = 1.8;
+  }
+  cible = Math.min(0.95, cible + orbe.flash * 0.5);
+  orbe.flash = Math.max(0, orbe.flash - dt * 1.4);
+  vague.amp += (cible - vague.amp) * Math.min(1, dt * 9);
+  vague.alpha += (alpha - vague.alpha) * Math.min(1, dt * 4);
+  vague.temps += dt * vitesse;
+  orbe.niveau = vague.amp;
+
+  ctx.clearRect(0, 0, W, H);
+  const t = vague.temps;
+  const A = (H / 2) * 0.92 * vague.amp;
+  const pas = Math.max(2, Math.round(3 * dpr));
+
+  // ligne centrale
+  const ligne = ctx.createLinearGradient(0, 0, W, 0);
+  ligne.addColorStop(0, 'rgba(120,170,255,0)');
+  ligne.addColorStop(0.5, `rgba(170,200,255,${0.55 * vague.alpha})`);
+  ligne.addColorStop(1, 'rgba(120,170,255,0)');
+  ctx.fillStyle = ligne;
+  ctx.fillRect(0, cy - dpr * 0.75, W, dpr * 1.5);
+
+  ctx.globalCompositeOperation = 'lighter';
+  for (const r of RUBANS) {
+    const centre = Math.sin(t * 0.35 * r.derive + r.graine) * 0.45;   // le ruban se promène
+    const respire = 0.75 + 0.25 * Math.sin(t * 0.9 + r.graine * 2);
+    const haut = [], bas = [];
+    for (let x = 0; x <= W; x += pas) {
+      const nx = (x - W / 2) / (W / 2);                                  // -1 … 1
+      const bords = Math.pow(Math.max(0, 1 - nx * nx), 2);               // s'éteint aux bords
+      const enveloppe = Math.exp(-Math.pow((nx - centre) / r.larg, 2)) * bords;
+      const y = A * r.amp * respire * enveloppe * Math.abs(Math.sin(r.freq * Math.PI * nx + t * r.vit + r.graine));
+      haut.push([x, cy - y]);
+      bas.push([x, cy + y]);
+    }
+    const [cr, cg, cb] = r.couleur;
+    const grad = ctx.createLinearGradient(0, cy - A, 0, cy + A);
+    grad.addColorStop(0, `rgba(${cr},${cg},${cb},${0.15 * vague.alpha})`);
+    grad.addColorStop(0.5, `rgba(${cr},${cg},${cb},${0.6 * vague.alpha})`);
+    grad.addColorStop(1, `rgba(${cr},${cg},${cb},${0.15 * vague.alpha})`);
+    ctx.beginPath();
+    ctx.moveTo(haut[0][0], haut[0][1]);
+    for (const [x, y] of haut) ctx.lineTo(x, y);
+    for (let i = bas.length - 1; i >= 0; i--) ctx.lineTo(bas[i][0], bas[i][1]);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+    // contour lumineux
+    ctx.beginPath();
+    ctx.moveTo(haut[0][0], haut[0][1]);
+    for (const [x, y] of haut) ctx.lineTo(x, y);
+    ctx.strokeStyle = `rgba(${cr},${cg},${cb},${0.5 * vague.alpha})`;
+    ctx.lineWidth = dpr;
+    ctx.stroke();
+  }
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+let dernier = performance.now();
+function boucle(tms) {
+  const dt = Math.min(0.05, (tms - dernier) / 1000);
+  dernier = tms;
+  niveauMicro = lireNiveauMicro();
+  surveillerInterruption(dt);
+  dessinerVague(dt, tms / 1000);
+  requestAnimationFrame(boucle);
+}
+
+// ---------------------------------------------------------------
+// Démarrage
+// ---------------------------------------------------------------
+(async function demarrer() {
+  try {
+    await chargerConfig();
+  } catch {
+    cfg = { nom: 'Sylvain', phraseReveil: 'bonjour jarvis', phraseFin: 'merci', langue: 'fr-CA', vitesseVoix: 1, fermetureAutoSec: 120, dossiers: [] };
+    avertir('Le serveur de Jarvis ne répond pas. Lance « node server.js ».');
+  }
+  changerEtat('off');
+  requestAnimationFrame(boucle);
+  try {
+    const e = await (await fetch('/api/etat')).json();
+    voixLocaleDispo = !!e.voixLocale;
+    whisperDispo = !!e.whisper;
+    if (!e.voixLocale) setTimeout(() => avertir('Voix locale pas installée : double-clic sur install-voix pour une meilleure voix.'), 9000);
+    if (!e.codex && !e.claude) avertir('Ni Codex (ChatGPT) ni Claude Code ne sont installés. Voir LISEZMOI.');
+  } catch {}
+  if (!Reco && !whisperDispo) avertir('Ouvre Jarvis dans Google Chrome (ou Edge) pour la reconnaissance vocale.');
+  // Whisper peut prendre un moment à se charger (et à se télécharger la 1re fois)
+  const attenteWhisper = setInterval(async () => {
+    if (cfg.reconnaissance === 'navigateur') return;
+    try {
+      const e = await (await fetch('/api/etat')).json();
+      if (!e.whisper) return;
+      whisperDispo = true;
+      clearInterval(attenteWhisper);
+      if (etat !== 'off' && !modeWhisper && await ouvrirCapture()) {
+        modeWhisper = true;
+        arreterReco();
+      }
+    } catch {}
+  }, 3000);
+})();

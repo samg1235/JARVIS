@@ -1,0 +1,1327 @@
+// Jarvis — serveur local (Node.js, aucune dépendance)
+// Démarrer : node server.js   puis ouvrir http://localhost:4321 dans Chrome
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const PORT = Number(process.env.BOB_PORT) || 4321;
+const ROOT = __dirname;
+const PUBLIC = path.join(ROOT, 'public');
+const WS = path.join(ROOT, 'bob');                 // dossier de travail de l'IA
+const ECRAN = path.join(WS, 'ecran');              // ce qui s'affiche à l'écran
+const DOCS = path.join(WS, 'documents');           // diagrammes et notes sauvegardés
+const INTERNE = path.join(WS, '.bob');             // fichiers internes
+const CONVERSATIONS = path.join(WS, 'conversations'); // chaque conversation, en entier
+const MEMOIRE = path.join(WS, 'MEMOIRE.md');         // ce que Jarvis doit se rappeler d'une fois à l'autre
+const CONFIG_FILE = path.join(ROOT, 'config.json');
+const IS_WIN = process.platform === 'win32';
+// Sur Windows, les programmes npm passent par cmd.exe : il faut tuer tout l'arbre
+function tuerProc(p) {
+  if (!p) return;
+  if (IS_WIN && p.pid) {
+    try { spawn('taskkill', ['/pid', String(p.pid), '/T', '/F'], { windowsHide: true }); return; } catch {}
+  }
+  try { p.kill(); } catch {}
+}
+
+for (const d of [WS, ECRAN, DOCS, INTERNE, CONVERSATIONS]) fs.mkdirSync(d, { recursive: true });
+if (!fs.existsSync(MEMOIRE)) {
+  fs.writeFileSync(MEMOIRE, '# Mémoire de Jarvis\n\n## Projets\n\n## À se rappeler\n\n## Dernières conversations\n', 'utf8');
+}
+const lireMemoire = () => { try { return fs.readFileSync(MEMOIRE, 'utf8').trim(); } catch { return ''; } };
+
+// =====================================================================
+// Configuration
+// =====================================================================
+const DEFAULT_CONFIG = {
+  nom: 'Sylvain',
+  phraseReveil: 'bonjour jarvis',
+  reveilVocal: false,       // false : on appuie sur un bouton pour parler (pas de « Bonjour Jarvis »)
+  phraseFin: 'merci',
+  langue: 'fr-CA',
+  cerveau: 'auto-chatgpt',  // ordre pour le gros modèle : auto-chatgpt | auto-claude | chatgpt | claude
+  modeVitesse: 'auto',      // auto | rapide | complet
+  modeleClaudeRapide: 'haiku',
+  modeleClaude: 'sonnet',   // gros modèle Claude : sonnet | opus | haiku
+  reconnaissance: 'auto',   // auto (Whisper si installé) | navigateur
+  sttModele: 'large-v3-turbo', // modèle Whisper (plus petit = plus rapide : small, medium)
+  langueEcoute: 'auto',     // auto : chaque phrase en français ou en anglais | fr : toujours français
+  silenceFinMs: 700,        // silence qui marque la fin d'une phrase
+  // Mots que Whisper doit s'attendre à entendre (franglais, outils, noms…)
+  vocabulaire: 'transcribe, transcription, tester, checker, le mode, live, whatever, setup, download, print, imprimante 3D, Codex, ChatGPT, Claude, frein, vis, perceuse, scie, pouces, pieds, millimètres',
+  voixBob: 'edge:fr-CA-AntoineNeural', // « edge:<voix> », « piper:<voix>:<locuteur> » ou « navigateur »
+  voix: '',                 // voix du navigateur si voixBob = navigateur (vide = auto)
+  vitesseVoix: 1.1,
+  fermetureAutoSec: 120,    // ferme la conversation après ce silence (0 = jamais)
+  dossiers: [],             // dossiers que Jarvis peut consulter (chemins complets)
+  modele: '',               // gros modèle ChatGPT (vide = modèle par défaut de Codex)
+  modeleChatgptRapide: 'gpt-5.4-mini', // petit modèle ChatGPT pour les questions simples (beaucoup moins de crédits)
+  reflexion: 'low',         // réflexion de Codex pour le gros modèle
+  ville: '',                // ville pour la météo et les nouvelles locales (vide = Québec)
+  sandboxWindows: 'normal'  // Windows : normal (bac à sable) | complet (si Codex n'arrive pas à écrire le canvas)
+};
+
+function lireConfig() {
+  try {
+    return { ...DEFAULT_CONFIG, ...JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')) };
+  } catch {
+    return { ...DEFAULT_CONFIG };
+  }
+}
+function ecrireConfig(cfg) {
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), 'utf8');
+}
+if (!fs.existsSync(CONFIG_FILE)) ecrireConfig(DEFAULT_CONFIG);
+
+// =====================================================================
+// Outils disponibles
+// =====================================================================
+function verifier(commande) {
+  return new Promise((resolve) => {
+    let out = '';
+    let p;
+    try { p = spawn(commande, ['--version'], { shell: IS_WIN }); } catch { return resolve({ ok: false }); }
+    p.stdout.on('data', (d) => (out += d));
+    p.on('error', () => resolve({ ok: false }));
+    p.on('close', (code) => resolve({ ok: code === 0, version: out.trim() }));
+  });
+}
+let codexDispo = null, codexVersion = '';
+let claudeDispo = null, claudeVersion = '';
+async function verifierOutils() {
+  const [a, b] = await Promise.all([verifier('codex'), verifier('claude')]);
+  codexDispo = a.ok; codexVersion = a.version || '';
+  claudeDispo = b.ok; claudeVersion = b.version || '';
+}
+
+// =====================================================================
+// État de la conversation
+// =====================================================================
+const limiteAtteinte = { chatgpt: 0, claude: 0 }; // moment où la limite a été vue
+const limiteRecente = (c) => Date.now() - limiteAtteinte[c] < 30 * 60 * 1000;
+let historique = [];      // [{ lui, bob }] — la conversation en cours
+let aSynchroniser = [];   // réponses du gros modèle que le cerveau rapide n'a pas vues
+const processusEnCours = new Set();
+
+// Journal de ce qui se passe (pour diagnostiquer sans deviner) : bob/.bob/journal.txt
+const JOURNAL = path.join(INTERNE, 'journal.txt');
+function journal(type, donnees) {
+  try {
+    const d = new Date();
+    const h = [d.getHours(), d.getMinutes(), d.getSeconds()].map((x) => String(x).padStart(2, '0')).join(':') +
+      '.' + String(d.getMilliseconds()).padStart(3, '0');
+    fs.appendFileSync(JOURNAL, `${h}  ${type}  ${donnees ? JSON.stringify(donnees) : ''}\n`);
+    const t = fs.statSync(JOURNAL).size;
+    if (t > 2e6) fs.renameSync(JOURNAL, JOURNAL + '.ancien');
+  } catch {}
+}
+
+function classerErreur(tout) {
+  tout = String(tout || '').toLowerCase();
+  if (/usage limit|rate limit|429|quota|limit reached|hit your limit|limite|out of credits|credit balance/.test(tout)) return 'limite';
+  if (/log ?in|not logged|unauthori|401|credential|authentication|oauth/.test(tout)) return 'connexion';
+  if (/network|enotfound|econn|offline|dns|fetch failed/.test(tout)) return 'reseau';
+  return 'inconnue';
+}
+
+// Découpe un texte qui arrive petit à petit en phrases complètes
+class Decoupeur {
+  constructor(surPhrase) { this.tampon = ''; this.surPhrase = surPhrase; this.premier = true; }
+  ajouter(t) {
+    this.tampon += t;
+    let m;
+    // fin de phrase : . ! ? … ; : suivi d'un espace, ou retour de ligne
+    while ((m = this.tampon.match(/^([\s\S]*?(?:[.!?…;:](?=\s)|\n))\s*/))) {
+      this.emettre(m[1]);
+      this.tampon = this.tampon.slice(m[0].length);
+    }
+    // Pour que Jarvis commence à parler plus vite, le tout premier morceau peut s'arrêter à une virgule
+    if (this.premier && (m = this.tampon.match(/^([^,]{18,}?,)\s+/))) {
+      this.emettre(m[1]);
+      this.tampon = this.tampon.slice(m[0].length);
+    }
+  }
+  finir() { this.emettre(this.tampon); this.tampon = ''; }
+  emettre(p) {
+    p = p.replace(/[*_#`>]+/g, '').replace(/^\s*[-•]\s+/, '').trim();
+    if (/[a-z0-9À-ÿ]/i.test(p)) { this.premier = false; this.surPhrase(p); }
+  }
+}
+
+// =====================================================================
+// Date, heure et lieu (donnés à chaque demande)
+// =====================================================================
+function maintenant(cfg) {
+  const d = new Date();
+  return {
+    date: d.toLocaleDateString('fr-CA', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }),
+    heure: d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' }),
+    lieu: cfg.ville ? `${cfg.ville}, Québec, Canada` : 'Québec, Canada',
+  };
+}
+function contexteMaintenant(cfg) {
+  const m = maintenant(cfg);
+  return `Nous sommes le ${m.date}, il est ${m.heure}. Lieu : ${m.lieu}.`;
+}
+
+// Minuteurs et rappels en cours (la page les envoie avec chaque question) : Jarvis peut les corriger
+let minuteursActifs = [];
+function etatMinuteurs() {
+  const l = minuteursActifs.filter((x) => x && x.id && x.fin > Date.now()).map((x) => {
+    const d = new Date(x.fin);
+    const quand = d.toLocaleDateString('fr-CA', { weekday: 'long', day: 'numeric', month: 'long' }) + ' à ' +
+      d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+    return x.genre === 'rappel'
+      ? `- ${x.id} : rappel « ${x.libelle || ''} » le ${quand}`
+      : `- ${x.id} : minuteur « ${x.libelle || 'sans nom'} », sonne le ${quand}`;
+  });
+  return l.length ? 'Minuteurs et rappels en cours (pour en corriger un : [ANNULER: id] puis le nouveau) :\n' + l.join('\n') : '';
+}
+
+// Durée dite à voix haute → secondes (« 10 minutes », « une heure et demie », « 1 minute 30 »)
+const NOMBRES = { un: 1, une: 1, deux: 2, trois: 3, quatre: 4, cinq: 5, six: 6, sept: 7, huit: 8, neuf: 9, dix: 10,
+  onze: 11, douze: 12, treize: 13, quatorze: 14, quinze: 15, seize: 16, vingt: 20, trente: 30, quarante: 40, cinquante: 50 };
+function dureeEnSecondes(t) {
+  let total = 0, trouve = false;
+  if (/\bdemi heure\b/.test(t)) { total += 1800; trouve = true; }
+  const re = /(\d+(?:[.,]\d+)?|quarante cinq|vingt cinq|trente cinq|[a-z]+)\s*(heures?|h|minutes?|min|secondes?|sec)\b(\s+et\s+(demie?|quart))?/g;
+  let m, derniereUnite = 0;
+  while ((m = re.exec(t))) {
+    let n = /^\d/.test(m[1]) ? parseFloat(m[1].replace(',', '.'))
+      : m[1].includes(' ') ? m[1].split(' ').reduce((a, w) => a + (NOMBRES[w] || 0), 0) : NOMBRES[m[1]];
+    if (!n) continue;
+    const u = /^h/.test(m[2]) ? 3600 : /^m/.test(m[2]) ? 60 : 1;
+    if (m[4]) n += m[4] === 'quart' ? 0.25 : 0.5;
+    total += n * u; derniereUnite = u; trouve = true;
+  }
+  // « 1 minute 30 » : le nombre qui suit compte dans l'unité plus petite
+  const reste = t.match(/(?:heures?|minutes?)\s+(\d+)\s*$/);
+  if (trouve && reste && derniereUnite > 1) total += parseInt(reste[1], 10) * (derniereUnite / 60);
+  return trouve ? Math.round(total) : 0;
+}
+function dureeTexte(s) {
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  const p = [];
+  if (h) p.push(`${h} heure${h > 1 ? 's' : ''}`);
+  if (m) p.push(`${m} minute${m > 1 ? 's' : ''}`);
+  if (sec) p.push(`${sec} seconde${sec > 1 ? 's' : ''}`);
+  return p.join(' ') || '0 seconde';
+}
+
+// Les choses simples se font tout de suite, sans modèle (instantané)
+const POLI = String.raw`(?:(?:dis moi|peux tu me dire|tu peux me dire|sais tu|jarvis)\s+)?`;
+const FIN_POLI = String.raw`(?:\s+(?:s il te plait|s il vous plait|jarvis))?`;
+function reponseLocale(t, cfg) {
+  t = t.trim();
+  const m = maintenant(cfg);
+  if (new RegExp(`^${POLI}(il est quelle heure|quelle heure il est|quelle heure est il|quelle heure qu il est|c est quoi l heure|t as l heure|l heure)${FIN_POLI}$`).test(t))
+    return { texte: `Il est ${m.heure}.` };
+  if (new RegExp(`^${POLI}(on est quel jour|quel jour on est|quel jour sommes nous|c est quel jour|on est le combien|quelle date on est|c est quoi la date|quelle est la date|quelle date|la date)( aujourd hui| d aujourd hui)?${FIN_POLI}$`).test(t))
+    return { texte: `On est le ${m.date}.` };
+  const mots = t.split(/\s+/).length;
+  if (mots <= 8 && /\b(musique|video|youtube|toune|chanson)\b/.test(t)) {
+    const c = /\b(arrete|arreter|stop|stoppe|coupe|ferme|enleve)\b/.test(t) ? 'stop'
+      : /\bpause\b/.test(t) ? 'pause'
+      : /^(repars|reprends|reprend|remets|continue|relance)( la| le)? (musique|video|toune|chanson)$/.test(t) ? 'reprendre'
+      : /\b(monte|plus fort|augmente)\b/.test(t) ? 'plus fort'
+      : /\b(baisse|moins fort|diminue)\b/.test(t) ? 'moins fort' : null;
+    if (c) return { texte: '', actions: [{ genre: 'lecteur', commande: c }] };
+  }
+  if (/\b(minuteur|minuterie|chrono|chronometre|timer)\b/.test(t)) {
+    if (/\b(arrete|arreter|annule|annuler|enleve|stop|stoppe)\b/.test(t))
+      return { texte: 'Minuteur annulé.', actions: [{ genre: 'minuteur', stop: true }] };
+    const sec = dureeEnSecondes(t);
+    if (sec >= 5) return { texte: `Minuteur de ${dureeTexte(sec)}, c'est parti.`, actions: [{ genre: 'minuteur', secondes: sec, libelle: '' }] };
+  }
+  return null;
+}
+
+// Recherche YouTube directe (sans clé ni modèle) : les premières vidéos trouvées
+async function chercherYoutube(q) {
+  const url = 'https://www.youtube.com/results?hl=fr&gl=CA&search_query=' + encodeURIComponent(q);
+  const r = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
+      'Accept-Language': 'fr-CA,fr;q=0.9,en;q=0.8' },
+    signal: AbortSignal.timeout(8000),
+  });
+  const html = await r.text();
+  const liste = [], vus = new Set();
+  const re = /"videoRenderer":\{"videoId":"([\w-]{11})"/g;
+  let m;
+  while ((m = re.exec(html)) && liste.length < 6) {
+    if (vus.has(m[1])) continue;
+    vus.add(m[1]);
+    const t = html.slice(m.index, m.index + 4000).match(/"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/);
+    let titre = '';
+    try { titre = t ? JSON.parse('"' + t[1] + '"') : ''; } catch {}
+    liste.push({ id: m[1], titre });
+  }
+  // Format de page différent : n'importe quel identifiant de vidéo
+  if (!liste.length) {
+    for (const x of html.matchAll(/"videoId":"([\w-]{11})"/g)) {
+      if (!vus.has(x[1])) { vus.add(x[1]); liste.push({ id: x[1], titre: '' }); }
+      if (liste.length >= 6) break;
+    }
+  }
+  return liste;
+}
+
+// Ouvre une page dans le navigateur de l'ordinateur (secours quand YouTube refuse le lecteur intégré)
+function ouvrirNavigateur(url) {
+  if (!/^https:\/\/(www\.)?youtube\.com\//.test(url)) return;
+  try {
+    if (IS_WIN) spawn('cmd', ['/c', `start "" "${url}"`], { windowsVerbatimArguments: true, windowsHide: true, detached: true, stdio: 'ignore' }).unref();
+    else spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
+  } catch {}
+}
+
+// Les modèles demandent des actions avec des marques : [MUSIQUE: ...] [VIDEO: ...] [LECTEUR: ...]
+// [MINUTEUR: ...] [RAPPEL: ...]. Elles sont retirées de ce qui est dit et envoyées à la page.
+class FiltreActions {
+  constructor(sortie, finSortie, surAction) {
+    this.sortie = sortie; this.finSortie = finSortie; this.surAction = surAction;
+    this.tampon = ''; this.promesses = [];
+  }
+  ajouter(t) {
+    this.tampon += t;
+    for (;;) {
+      const i = this.tampon.indexOf('[');
+      if (i < 0) { if (this.tampon) this.sortie(this.tampon); this.tampon = ''; return; }
+      if (i > 0) { this.sortie(this.tampon.slice(0, i)); this.tampon = this.tampon.slice(i); }
+      const j = this.tampon.indexOf(']');
+      if (j < 0) {
+        if (this.tampon.length > 300) { this.sortie(this.tampon); this.tampon = ''; }
+        return;
+      }
+      const marque = this.tampon.slice(0, j + 1);
+      this.tampon = this.tampon.slice(j + 1);
+      const m = marque.match(/^\[\s*(MUSIQUE|VID[EÉ]O|LECTEUR|MINUTEUR|RAPPEL|ANNULER)\s*:\s*([^\]]*)\]$/i);
+      if (m) {
+        const p = this.surAction(m[1].toUpperCase().replace('É', 'E'), m[2].trim());
+        if (p) this.promesses.push(p);
+      } else this.sortie(marque);
+    }
+  }
+  finir() { if (this.tampon) this.sortie(this.tampon); this.tampon = ''; this.finSortie(); }
+  attendre() { return Promise.all(this.promesses); }
+}
+
+function actionDepuisMarque(genre, contenu, emettre, texteLui = '') {
+  const normal = contenu.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+  if (genre === 'MUSIQUE' || genre === 'VIDEO') {
+    if (!contenu) return null;
+    return chercherYoutube(contenu)
+      .then((liste) => emettre({ type: 'action', genre: 'youtube', mode: genre === 'VIDEO' ? 'grand' : 'mini', requete: contenu, liste }))
+      .catch((e) => {
+        console.log('[youtube] recherche impossible :', e.message);
+        emettre({ type: 'action', genre: 'youtube', mode: genre === 'VIDEO' ? 'grand' : 'mini', requete: contenu, liste: [] });
+      });
+  }
+  if (genre === 'LECTEUR') {
+    const c = /stop|arret|ferme|coupe/.test(normal) ? 'stop' : /pause/.test(normal) ? 'pause'
+      : /repr|repar|play|continu/.test(normal) ? 'reprendre' : /plus fort|monte/.test(normal) ? 'plus fort'
+      : /moins fort|baisse/.test(normal) ? 'moins fort' : null;
+    if (c) emettre({ type: 'action', genre: 'lecteur', commande: c });
+    return null;
+  }
+  if (genre === 'MINUTEUR') {
+    if (/stop|annul|arret|enleve/.test(normal)) { emettre({ type: 'action', genre: 'minuteur', stop: true }); return null; }
+    const [duree, ...reste] = contenu.split('|');
+    const brut = duree.trim();
+    const sec = /^\d+$/.test(brut) ? parseInt(brut, 10) : dureeEnSecondes(brut.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, ''));
+    if (sec > 0) emettre({ type: 'action', genre: 'minuteur', secondes: sec, libelle: reste.join('|').trim() });
+    return null;
+  }
+  if (genre === 'ANNULER') {
+    for (const id of contenu.split(/[,\s]+/).filter(Boolean)) emettre({ type: 'action', genre: 'annuler', id });
+    return null;
+  }
+  if (genre === 'RAPPEL') {
+    const [quand, ...reste] = contenu.split('|');
+    const q = quand.trim().match(/^(?:(\d{4}-\d{2}-\d{2})\s+)?(\d{1,2})\s*[:h]\s*(\d{2})?$/);
+    if (!q) return null;
+    let h = parseInt(q[2], 10);
+    // « 3 h 30 » dans un garage, c'est l'après-midi (sauf s'il dit « du matin » ou « la nuit »)
+    const lui = texteLui.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    if (h >= 1 && h <= 6 && !/\b(matin|nuit|am)\b/.test(lui)) h += 12;
+    emettre({ type: 'action', genre: 'rappel', date: q[1] || '', heure: `${String(h).padStart(2, '0')}:${q[3] || '00'}`,
+      texte: reste.join('|').trim() });
+    return null;
+  }
+  return null;
+}
+
+// =====================================================================
+// Cerveau rapide : Claude (Haiku) toujours allumé
+// =====================================================================
+// Un seul processus Claude Code reste ouvert ; chaque question lui est envoyée
+// par stdin (stream-json) et la réponse revient mot par mot.
+class ClaudeChaud {
+  constructor() {
+    this.proc = null;
+    this.tours = [];          // questions en attente de réponse, dans l'ordre
+    this.tampon = '';
+    this.avecEffort = true;
+    this.arretVoulu = false;
+    this.debut = 0;
+  }
+  get pret() { return !!this.proc; }
+
+  demarrer() {
+    if (this.proc || claudeDispo === false) return;
+    const cfg = lireConfig();
+    const vide = IS_WIN ? '""' : '';
+    const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
+      '--include-partial-messages', '--verbose', '--no-session-persistence',
+      '--model', cfg.modeleClaudeRapide || 'haiku',
+      '--tools', vide, '--strict-mcp-config', '--disable-slash-commands', '--no-chrome',
+      '--system-prompt-file', path.join('.bob', 'rapide-systeme.md')];
+    // Le cerveau rapide reçoit ses règles + la mémoire à jour
+    try {
+      fs.writeFileSync(path.join(INTERNE, 'rapide-systeme.md'),
+        fs.readFileSync(path.join(WS, 'RAPIDE.md'), 'utf8') +
+        '\n\nCE QUE TU SAIS DÉJÀ (ta mémoire des conversations passées — utilise-la, sans la réciter) :\n' + lireMemoire(), 'utf8');
+    } catch {}
+    if (this.avecEffort) args.push('--effort', 'low');
+    this.arretVoulu = false;
+    this.debut = Date.now();
+    let p;
+    try { p = spawn('claude', args, { cwd: WS, shell: IS_WIN, env: process.env }); } catch { return; }
+    this.proc = p;
+    this.tampon = '';
+    let erreurs = '';
+    p.stdout.on('data', (d) => this.lire(String(d)));
+    p.stderr.on('data', (d) => { erreurs += d; });
+    p.stdin.on('error', () => {});
+    p.on('error', () => {});
+    p.on('close', () => {
+      if (this.proc === p) this.proc = null;
+      for (const t of this.tours) t.fin({ ok: false, erreur: classerErreur(erreurs) });
+      this.tours = [];
+      if (this.arretVoulu) return;
+      const vite = Date.now() - this.debut < 8000;
+      if (vite && this.avecEffort) this.avecEffort = false; // option refusée ? on réessaie sans
+      if (erreurs.trim()) console.log('[rapide] arrêt :', erreurs.trim().slice(-300));
+      setTimeout(() => this.demarrer(), vite ? 3000 : 500);
+    });
+    console.log('  Cerveau rapide (Claude ' + (cfg.modeleClaudeRapide || 'haiku') + ') allumé.');
+  }
+
+  arreter() {
+    this.arretVoulu = true;
+    if (this.proc) tuerProc(this.proc);
+    this.proc = null;
+  }
+  redemarrer() { this.arreter(); setTimeout(() => this.demarrer(), 200); }
+
+  lire(morceau) {
+    this.tampon += morceau;
+    let i;
+    while ((i = this.tampon.indexOf('\n')) >= 0) {
+      const ligne = this.tampon.slice(0, i).trim();
+      this.tampon = this.tampon.slice(i + 1);
+      if (!ligne) continue;
+      let ev;
+      try { ev = JSON.parse(ligne); } catch { continue; }
+      const tour = this.tours[0];
+      if (!tour) continue;
+      if (ev.type === 'stream_event' && ev.event && ev.event.type === 'content_block_delta' &&
+          ev.event.delta && ev.event.delta.type === 'text_delta') {
+        tour.texte += ev.event.delta.text;
+        tour.surTexte(ev.event.delta.text);
+      } else if (ev.type === 'assistant' && ev.message && Array.isArray(ev.message.content) && !tour.texte) {
+        // pas de morceaux reçus : on prend le message complet
+        const t = ev.message.content.filter((c) => c.type === 'text').map((c) => c.text).join('');
+        if (t) { tour.texte = t; tour.surTexte(t); }
+      } else if (ev.type === 'result') {
+        this.tours.shift();
+        const texte = (tour.texte || ev.result || '').trim();
+        tour.fin(ev.is_error || !texte
+          ? { ok: false, erreur: classerErreur(ev.result || ev.subtype) }
+          : { ok: true, texte });
+      }
+    }
+  }
+
+  // Envoie une question. surTexte reçoit le texte au fur et à mesure.
+  demander(contenu, surTexte) {
+    return new Promise((resolve) => {
+      if (!this.proc) return resolve({ ok: false, erreur: claudeDispo === false ? 'claude-absent' : 'pas-pret' });
+      const tour = { texte: '', surTexte, fin: resolve };
+      this.tours.push(tour);
+      const msg = { type: 'user', message: { role: 'user', content: [{ type: 'text', text: contenu }] } };
+      try { this.proc.stdin.write(JSON.stringify(msg) + '\n'); }
+      catch { this.tours = this.tours.filter((t) => t !== tour); resolve({ ok: false, erreur: 'pas-pret' }); }
+    });
+  }
+}
+const rapide = new ClaudeChaud();
+
+// =====================================================================
+// Gros modèle : Claude (Sonnet) ou ChatGPT (Codex), lancé à la demande
+// =====================================================================
+function promptComplet(texte, cfg) {
+  const l = [contexteMaintenant(cfg), etatMinuteurs(), `Tu parles à ${cfg.nom}, dans son garage. Ne dis jamais son nom.`,
+    'Dossiers externes que tu peux consulter (lecture seulement) :',
+    cfg.dossiers.length ? cfg.dossiers.map((d) => `- ${d}`).join('\n') : '- (aucun)',
+    'Tes documents sont dans ./documents, le canvas dans ./ecran, les anciennes conversations complètes dans ./conversations (voir AGENTS.md).',
+    '', 'Ta mémoire (MEMOIRE.md) :', lireMemoire()];
+  if (historique.length) {
+    l.push('', 'Conversation jusqu\'ici :');
+    for (const h of historique.slice(-8)) l.push(`${cfg.nom} : ${h.lui}`, `Jarvis : ${h.bob}`);
+  }
+  l.push('', `${cfg.nom} dit maintenant (transcrit par micro, peut contenir des erreurs) : ${texte}`);
+  return l.join('\n');
+}
+
+// Lance un programme ; s'arrête si la demande est annulée
+function lancer(commande, args, entree, demande, surSortie) {
+  return new Promise((resolve) => {
+    let stdout = '', stderr = '', fini = false, p;
+    try { p = spawn(commande, args, { cwd: WS, shell: IS_WIN, env: process.env }); }
+    catch { return resolve({ absent: true }); }
+    processusEnCours.add(p);
+    const tuer = () => tuerProc(p);
+    demande.surAnnulation(tuer);
+    const minuterie = setTimeout(tuer, 180000);
+    p.stdout.on('data', (d) => { stdout += d; if (surSortie) surSortie(String(d)); });
+    p.stderr.on('data', (d) => (stderr += d));
+    p.on('error', () => { if (!fini) { fini = true; clearTimeout(minuterie); processusEnCours.delete(p); resolve({ absent: true }); } });
+    p.stdin.on('error', () => {});
+    p.stdin.end(entree);
+    p.on('close', (code) => {
+      if (fini) return;
+      fini = true; clearTimeout(minuterie); processusEnCours.delete(p);
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+// Domaines des sites dans un texte (pour afficher leurs icônes)
+function sitesDans(texte) {
+  const vus = new Set();
+  for (const m of String(texte || '').matchAll(/https?:\/\/([a-z0-9.-]+\.[a-z]{2,})(\/[^\s"'<>)\]]*)?/gi)) {
+    const d = m[1].toLowerCase().replace(/^www\./, '');
+    if (!vus.has(d)) vus.add(d);
+    if (vus.size >= 6) break;
+  }
+  return [...vus];
+}
+
+async function grosClaude(texte, demande, surTexte, surOutil = () => {}) {
+  const cfg = lireConfig();
+  const args = ['-p', '--output-format', 'stream-json', '--include-partial-messages', '--verbose',
+    '--no-session-persistence', '--strict-mcp-config', '--disable-slash-commands', '--no-chrome',
+    '--model', cfg.modeleClaude || 'sonnet',
+    '--permission-mode', 'acceptEdits',
+    '--allowedTools', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebSearch', 'WebFetch',
+    'Bash(python3:*)', 'Bash(python:*)', 'Bash(node:*)', 'Bash(cp:*)', 'Bash(ls:*)', 'Bash(mkdir:*)', 'Bash(curl:*)'];
+  let tampon = '', texteTour = '', resultat = null, erreurRes = '';
+  const sitesMontres = new Set();
+  const montrerSite = (d) => { if (d && !sitesMontres.has(d) && sitesMontres.size < 8) { sitesMontres.add(d); surOutil({ genre: 'site', domaine: d }); } };
+  // Le gros modèle peut faire plusieurs étapes : on ne dit que le texte du dernier message.
+  const lire = (d) => {
+    tampon += d;
+    let i;
+    while ((i = tampon.indexOf('\n')) >= 0) {
+      const ligne = tampon.slice(0, i).trim();
+      tampon = tampon.slice(i + 1);
+      let ev;
+      try { ev = JSON.parse(ligne); } catch { continue; }
+      if (ev.type === 'stream_event' && ev.event) {
+        if (ev.event.type === 'message_start') texteTour = '';
+        if (ev.event.type === 'content_block_delta' && ev.event.delta && ev.event.delta.type === 'text_delta') {
+          texteTour += ev.event.delta.text;
+        }
+      } else if (ev.type === 'assistant' && ev.message && Array.isArray(ev.message.content)) {
+        // Ce que le gros modèle fait : recherche, lecture d'un site, création pour le canvas
+        for (const c of ev.message.content) {
+          if (c.type !== 'tool_use' || !c.input) continue;
+          if (c.name === 'WebSearch') surOutil({ genre: 'recherche', texte: c.input.query });
+          else if (c.name === 'WebFetch') sitesDans(c.input.url).forEach(montrerSite);
+          else if ((c.name === 'Write' || c.name === 'Edit') && /ecran/.test(c.input.file_path || '')) {
+            surOutil({ genre: 'canvas', texte: path.basename(c.input.file_path) });
+          }
+        }
+      } else if (ev.type === 'user' && ev.message && Array.isArray(ev.message.content)) {
+        for (const c of ev.message.content) {
+          if (c.type !== 'tool_result') continue;
+          const contenu = Array.isArray(c.content) ? c.content.map((x) => x.text || '').join(' ') : c.content;
+          sitesDans(contenu).forEach(montrerSite);
+        }
+      } else if (ev.type === 'result') {
+        resultat = typeof ev.result === 'string' ? ev.result.trim() : '';
+        if (ev.is_error) erreurRes = resultat || ev.subtype || 'erreur';
+      }
+    }
+  };
+  const r = await lancer('claude', args, promptComplet(texte, cfg), demande, lire);
+  if (r.absent) { claudeDispo = false; return { ok: false, erreur: 'claude-absent' }; }
+  if (demande.annulee) return { ok: false, erreur: 'annulee' };
+  const reponse = (resultat || texteTour || '').trim();
+  if (!erreurRes && ERREURS_CLAUDE.some((e) => reponse.toLowerCase().startsWith(e))) erreurRes = reponse;
+  if (!erreurRes && reponse) { surTexte(reponse); return { ok: true, texte: reponse }; }
+  console.log('[gros claude] erreur :', (erreurRes + ' ' + r.stderr).slice(-500));
+  return { ok: false, erreur: classerErreur(erreurRes + ' ' + r.stderr + ' ' + r.stdout) };
+}
+
+let miniIndisponible = false; // le petit modèle a été refusé : on n'insiste plus
+async function grosCodex(texte, demande, surTexte, effortForce, surOutil = () => {}, petit = false) {
+  const cfg = lireConfig();
+  const sortie = path.join('.bob', `reponse-${Date.now()}.txt`); // relatif au dossier de travail
+  const effort = effortForce || cfg.reflexion || 'low';
+  const args = ['exec', '--json', '--skip-git-repo-check', '--ephemeral', '-o', sortie,
+    '-c', 'approval_policy="never"',
+    '-c', `sandbox_mode="${IS_WIN && cfg.sandboxWindows === 'complet' ? 'danger-full-access' : 'workspace-write'}"`,
+    '-c', `model_reasoning_effort="${effort}"`];
+  if (!petit) args.push('-c', 'web_search="live"');
+  // Windows : bac à sable natif sans droits administrateur
+  if (IS_WIN && cfg.sandboxWindows !== 'complet') args.push('-c', 'windows.sandbox="unelevated"');
+  const modele = petit ? cfg.modeleChatgptRapide : cfg.modele;
+  if (modele) args.push('-m', modele);
+  args.push('-');
+  let tampon = '';
+  const lire = (d) => {
+    tampon += d;
+    let i;
+    while ((i = tampon.indexOf('\n')) >= 0) {
+      const ligne = tampon.slice(0, i).trim();
+      tampon = tampon.slice(i + 1);
+      let ev;
+      try { ev = JSON.parse(ligne); } catch { continue; }
+      const item = ev.item || {};
+      if (/search/i.test(item.type || '') && ev.type === 'item.started') {
+        const q = item.query || (item.action && item.action.query);
+        if (q) surOutil({ genre: 'recherche', texte: q });
+      }
+      if (/search/i.test(item.type || '') && ev.type === 'item.completed') {
+        sitesDans(JSON.stringify(item)).forEach((d) => surOutil({ genre: 'site', domaine: d }));
+      }
+      if (item.type === 'file_change' && /ecran/.test(JSON.stringify(item))) surOutil({ genre: 'canvas', texte: '' });
+    }
+  };
+  let prompt = promptComplet(texte, cfg);
+  if (petit) prompt = 'Tu es le PETIT modèle de Jarvis (rapide, sans Internet). Si la demande a besoin d\'Internet (nouvelles, météo, prix, horaires), ' +
+    'du canvas, de fichiers, d\'un plan ou d\'un long travail, réponds SEULEMENT [GROS] et rien d\'autre. ' +
+    'Sinon réponds toi-même (rappels, minuteurs, musique, calculs, conversions, conseils : oui).\n\n' + prompt;
+  const r = await lancer('codex', args, prompt, demande, lire);
+  if (r.absent) { codexDispo = false; return { ok: false, erreur: 'codex-absent' }; }
+  if (demande.annulee) return { ok: false, erreur: 'annulee' };
+  let reponse = '';
+  try { reponse = fs.readFileSync(path.join(WS, sortie), 'utf8').trim(); fs.unlink(path.join(WS, sortie), () => {}); } catch {}
+  if (!reponse) {
+    for (const ligne of r.stdout.split('\n')) {
+      try { const ev = JSON.parse(ligne); if (ev.item && ev.item.type === 'agent_message' && ev.item.text) reponse = ev.item.text.trim(); } catch {}
+    }
+  }
+  if (reponse && petit && /^\s*\[\s*GROS/i.test(reponse)) return { ok: false, erreur: 'gros' };
+  if (reponse) { surTexte(reponse); return { ok: true, texte: reponse }; }
+  console.log(`[${petit ? 'petit' : 'gros'} chatgpt] erreur :`, (r.stderr || r.stdout).slice(-500));
+  return { ok: false, erreur: classerErreur(r.stderr + r.stdout) };
+}
+
+// =====================================================================
+// Mémoire : conversations enregistrées + résumé après chaque conversation
+// =====================================================================
+let conversation = null; // { fichier, titre, debut }
+
+function nomFichierConversation(titre) {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  const propre = titre.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-zA-Z0-9 ]+/g, ' ')
+    .trim().split(/\s+/).slice(0, 7).join(' ') || 'conversation';
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}h${p(d.getMinutes())} - ${propre}.md`;
+}
+
+function noterEchange(lui, bob) {
+  historique.push({ lui, bob });
+  if (historique.length > 40) historique = historique.slice(-40);
+  const cfg = lireConfig();
+  try {
+    if (!conversation) {
+      conversation = { fichier: nomFichierConversation(lui), titre: lui.slice(0, 80) };
+      fs.writeFileSync(path.join(CONVERSATIONS, conversation.fichier),
+        `# ${conversation.titre}\n\n_${new Date().toLocaleString('fr-CA')}_\n\n`, 'utf8');
+    }
+    fs.appendFileSync(path.join(CONVERSATIONS, conversation.fichier), `**${cfg.nom} :** ${lui}\n\n**Jarvis :** ${bob}\n\n`, 'utf8');
+  } catch (e) { console.log('[mémoire] impossible d\'écrire la conversation :', e.message); }
+}
+
+// Relit une conversation enregistrée (pour la reprendre)
+function lireConversation(fichier) {
+  const txt = fs.readFileSync(path.join(CONVERSATIONS, path.basename(fichier)), 'utf8');
+  const echanges = [];
+  const re = /\*\*[^*]+ :\*\* ([\s\S]*?)\n\n\*\*(?:Bob|Jarvis) :\*\* ([\s\S]*?)(?=\n\n\*\*|\s*$)/g;
+  let m;
+  while ((m = re.exec(txt))) echanges.push({ lui: m[1].trim(), bob: m[2].trim() });
+  const titre = (txt.match(/^# (.*)$/m) || [, fichier])[1];
+  return { titre, echanges };
+}
+
+function listeConversations() {
+  try {
+    return fs.readdirSync(CONVERSATIONS).filter((n) => n.endsWith('.md')).sort().reverse().slice(0, 50)
+      .map((n) => {
+        let titre = n.replace(/\.md$/, '');
+        try { titre = (fs.readFileSync(path.join(CONVERSATIONS, n), 'utf8').match(/^# (.*)$/m) || [, titre])[1]; } catch {}
+        return { fichier: n, titre, date: n.slice(0, 16).replace(/ (\d\d)h(\d\d)/, ' $1 h $2') };
+      });
+  } catch { return []; }
+}
+
+// Après une conversation : un petit modèle met à jour MEMOIRE.md
+let resumeEnCours = Promise.resolve();
+function resumerConversation(echanges, cfg) {
+  if (!echanges.length) return resumeEnCours;
+  resumeEnCours = resumeEnCours.then(async () => {
+    const texte = echanges.map((h) => `${cfg.nom} : ${h.lui}\nBob : ${h.bob}`).join('\n');
+    const consigne = [
+      'Tu tiens la mémoire de Jarvis, l\'assistant vocal du garage de ' + cfg.nom + '.',
+      'Voici la mémoire actuelle, puis la conversation qui vient de finir.',
+      'Réécris la mémoire COMPLÈTE en Markdown, avec les mêmes sections (# Mémoire de Jarvis, ## Projets, ## À se rappeler, ## Dernières conversations).',
+      '- Ajoute seulement les infos durables : projets, mesures, matériaux, décisions, outils qu\'il a, préférences, choses qu\'il a demandé de retenir.',
+      '- N\'invente rien. Corrige ce qui a changé. Reste court (60 lignes maximum).',
+      '- Dans « Dernières conversations », ajoute une ligne « - AAAA-MM-JJ : sujet en quelques mots » et garde les 10 plus récentes.',
+      '- Réponds UNIQUEMENT avec le contenu du fichier, rien d\'autre.',
+      '', '=== MÉMOIRE ACTUELLE ===', lireMemoire(), '', '=== CONVERSATION (' + new Date().toISOString().slice(0, 10) + ') ===', texte,
+    ].join('\n');
+    const demande = { annulee: false, surAnnulation: () => {} };
+    let nouvelle = '';
+    if (claudeDispo) {
+      const vide = IS_WIN ? '""' : '';
+      const r = await lancer('claude', ['-p', '--output-format', 'json', '--no-session-persistence', '--model', 'haiku',
+        '--tools', vide, '--strict-mcp-config', '--disable-slash-commands', '--no-chrome'], consigne, demande);
+      for (const ligne of String(r.stdout || '').trim().split('\n').reverse()) {
+        try { const j = JSON.parse(ligne); if (j.type === 'result' || 'result' in j) { if (!j.is_error) nouvelle = String(j.result || '').trim(); break; } } catch {}
+      }
+    }
+    if (!nouvelle && codexDispo) {
+      const sortie = path.join('.bob', 'memoire-proposee.txt');
+      await lancer('codex', ['exec', '--skip-git-repo-check', '--ephemeral', '-o', sortie, '-c', 'approval_policy="never"',
+        '-c', 'sandbox_mode="read-only"', '-c', 'model_reasoning_effort="low"', '-'], consigne, demande);
+      try { nouvelle = fs.readFileSync(path.join(WS, sortie), 'utf8').trim(); } catch {}
+    }
+    nouvelle = nouvelle.replace(/^```(?:markdown|md)?\s*/i, '').replace(/```\s*$/, '').trim();
+    if (nouvelle.startsWith('# ') && nouvelle.length > 40 && nouvelle.length < 20000) {
+      fs.copyFileSync(MEMOIRE, path.join(INTERNE, 'MEMOIRE.precedente.md'));
+      fs.writeFileSync(MEMOIRE, nouvelle + '\n', 'utf8');
+      journal('memoire', { mise_a_jour: true, lignes: nouvelle.split('\n').length });
+      console.log('[mémoire] mise à jour.');
+    } else {
+      journal('memoire', { mise_a_jour: false });
+    }
+  }).catch((e) => console.log('[mémoire] erreur :', e.message));
+  return resumeEnCours;
+}
+
+// =====================================================================
+// Une demande : rapide d'abord, gros modèle si nécessaire
+// =====================================================================
+const ERREURS_CLAUDE = ['authentication error', 'api error', 'please run /login', 'invalid api key', 'credit balance', 'not logged in', 'claude ai usage limit', 'you\'ve hit your limit'];
+const PHRASES_ATTENTE = ['Attends, je regarde ça.', 'Une seconde, je vérifie.', 'Laisse-moi regarder ça.'];
+
+async function traiterDemande(texte, demande, emettre) {
+  const cfg = lireConfig();
+  const debut = Date.now();
+  const duree = () => ((Date.now() - debut) / 1000).toFixed(1);
+  const phrases = new Decoupeur((p) => emettre({ type: 'phrase', texte: p }));
+  const decoupe = new FiltreActions((t) => phrases.ajouter(t), () => phrases.finir(),
+    (genre, contenu) => actionDepuisMarque(genre, contenu, emettre, texte));
+
+  // ---- 0. Ce qui demande clairement le gros modèle (canvas, fichiers, Internet) y va directement ----
+  const motsGros = /\b(canvas|ecran|montre|montrer|affiche|afficher|dessine|dessiner|diagramme|plan|plans|schema|croquis|tableau|3d|modele|note|notes|prends en note|ecris|ecrire|ajoute|ajouter|enleve|modifie|change le|mets|sauvegarde|enregistre|garde|fichier|document|cherche|chercher|recherche|internet|google|en ligne|prix|meteo|temperature|nouvelles|actualite|actualites|news|quoi de neuf|ouvre|ouvrir)\b/;
+  // Musique, vidéos, minuteurs, rappels : pas besoin d'Internet pour le modèle (Jarvis s'en occupe)
+  const motsActions = /\b(youtube|musique|chanson|chansons|toune|tounes|video|videos|minuteur|minuterie|chrono|timer|rappelle|rappel|alarme)\b/;
+  const motsInternet = /\b(cherche|chercher|recherche|internet|google|en ligne|prix|meteo|temperature|nouvelles|actualite|actualites|news|quoi de neuf)\b/;
+  const texteNormal = texte.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ');
+  const internet = motsInternet.test(texteNormal);
+  const directGros = (motsGros.test(texteNormal) && (internet || !motsActions.test(texteNormal))) ||
+    (internet && motsActions.test(texteNormal));
+
+  // ---- 0b. Heure, date, minuteur, pause de la musique : réponse instantanée ----
+  const locale = reponseLocale(texteNormal, cfg);
+  if (locale) {
+    for (const a of locale.actions || []) emettre({ type: 'action', ...a });
+    if (locale.texte) emettre({ type: 'phrase', texte: locale.texte });
+    noterEchange(texte, locale.texte || '(fait)');
+    return emettre({ type: 'fin', ok: true, cerveau: 'local', mode: 'rapide', duree: duree(), affichage: lireAffichage() });
+  }
+
+  // ---- 1. Cerveau rapide ----
+  const rapidePermis = cfg.modeVitesse !== 'complet' && cfg.cerveau !== 'chatgpt' &&
+    claudeDispo !== false && !limiteRecente('claude') && !(directGros && cfg.modeVitesse !== 'rapide');
+  let raisonGros = 'complet';
+  if (directGros && cfg.modeVitesse !== 'rapide') {
+    raisonGros = 'gros';
+    emettre({ type: 'attente', texte: PHRASES_ATTENTE[Math.floor(Math.random() * PHRASES_ATTENTE.length)] });
+  }
+  if (rapidePermis) {
+    if (!rapide.pret) rapide.demarrer();
+    let contenu = '';
+    if (aSynchroniser.length) {
+      contenu += 'Pour info, après vérification, tu as déjà répondu ceci :\n' +
+        aSynchroniser.map((h) => `- À « ${h.lui} » : « ${h.bob} »`).join('\n') + '\n\n';
+      aSynchroniser = [];
+    }
+    const em = etatMinuteurs();
+    contenu += `(${contexteMaintenant(cfg)})\n${em ? em + '\n' : ''}${cfg.nom} dit (transcrit par micro, peut contenir des erreurs) : ${texte}`;
+
+    let decision = '?', tampon = '';
+    const surTexte = (t) => {
+      if (demande.annulee) return;
+      if (decision === 'direct') return decoupe.ajouter(t);
+      tampon += t;
+      const debutTexte = tampon.trimStart();
+      // Un message d'erreur de Claude (pas connecté, plus de crédits…) ne doit jamais être lu à voix haute
+      const bas = debutTexte.toLowerCase();
+      if (ERREURS_CLAUDE.some((e) => e.startsWith(bas) || bas.startsWith(e))) {
+        if (debutTexte.length < 40 && !ERREURS_CLAUDE.some((e) => bas.startsWith(e))) return;
+        decision = 'erreur';
+        return;
+      }
+      if (debutTexte.length >= 6 || debutTexte.includes(']')) {
+        if (/^\[\s*GROS/i.test(debutTexte)) decision = 'gros';
+        else { decision = 'direct'; decoupe.ajouter(tampon); }
+      }
+    };
+    const r = await rapide.demander(contenu, surTexte);
+    if (demande.annulee) return;
+    if (r.ok && (decision === 'erreur' || ERREURS_CLAUDE.some((e) => r.texte.trim().toLowerCase().startsWith(e)))) {
+      r.ok = false;
+      r.erreur = /credit|limit/i.test(r.texte) ? 'limite' : 'connexion';
+      console.log('[rapide] erreur de Claude :', r.texte.slice(0, 120));
+    }
+    if (r.ok) {
+      if (decision === '?') {
+        if (/^\s*\[\s*GROS/i.test(r.texte)) decision = 'gros';
+        else { decision = 'direct'; decoupe.ajouter(tampon); }
+      }
+      if (decision === 'direct' && cfg.modeVitesse !== 'complet') {
+        decoupe.finir();
+        await decoupe.attendre();
+        noterEchange(texte, r.texte);
+        console.log(`[rapide] ${duree()}s`);
+        return emettre({ type: 'fin', ok: true, cerveau: 'claude', mode: 'rapide', duree: duree(), affichage: lireAffichage() });
+      }
+      raisonGros = 'gros';
+      // Jarvis prévient qu'il va vérifier (phrase préparée d'avance = instantané)
+      emettre({ type: 'attente', texte: PHRASES_ATTENTE[Math.floor(Math.random() * PHRASES_ATTENTE.length)] });
+    } else {
+      if (r.erreur === 'limite') limiteAtteinte.claude = Date.now();
+      console.log('[rapide] indisponible :', r.erreur);
+      raisonGros = 'secours';
+    }
+  }
+
+  // ---- 2. Gros modèle ----
+  const ordre = {
+    'auto-chatgpt': ['chatgpt', 'claude'], 'auto-claude': ['claude', 'chatgpt'],
+    chatgpt: ['chatgpt'], claude: ['claude'],
+  }[cfg.cerveau] || ['chatgpt', 'claude'];
+  const essais = ordre.length > 1 ? [...ordre.filter((c) => !limiteRecente(c)), ...ordre.filter(limiteRecente)] : ordre;
+  // Sans cerveau rapide (ex. ChatGPT seulement), une petite question se fait avec peu de réflexion
+  // Une recherche sur Internet mérite un peu plus de réflexion (sinon il abandonne trop vite)
+  const effortCodex = internet && /^(minimal|low)?$/.test(cfg.reflexion || '') ? 'medium'
+    : raisonGros === 'complet' && cfg.modeVitesse !== 'complet' && !rapidePermis && !directGros ? 'minimal' : null;
+
+  let dernier = { ok: false, erreur: 'aucun' };
+  for (const c of essais) {
+    if (c === 'chatgpt' && codexDispo === false) { dernier = { ok: false, erreur: 'codex-absent' }; continue; }
+    if (c === 'claude' && claudeDispo === false) { dernier = { ok: false, erreur: 'claude-absent' }; continue; }
+    const surTexte = (t) => { decoupe.ajouter(t); };
+    const surOutil = (o) => emettre({ type: 'outil', ...o });
+    let r;
+    let petit = c === 'chatgpt' && effortCodex === 'minimal' && cfg.modeleChatgptRapide && !miniIndisponible;
+    if (petit) {
+      r = await grosCodex(texte, demande, surTexte, 'low', surOutil, true);
+      if (!r.ok && r.erreur === 'inconnue' && !demande.annulee) {
+        console.log(`[petit chatgpt] « ${cfg.modeleChatgptRapide} » refusé : modèle par défaut à la place`);
+        miniIndisponible = true; petit = false;
+        r = await grosCodex(texte, demande, surTexte, effortCodex, surOutil);
+      } else if (!r.ok && r.erreur === 'gros' && !demande.annulee) {
+        // Le petit modèle passe la main : le gros fait la demande au complet
+        emettre({ type: 'attente', texte: PHRASES_ATTENTE[Math.floor(Math.random() * PHRASES_ATTENTE.length)] });
+        petit = false;
+        r = await grosCodex(texte, demande, surTexte, null, surOutil);
+      }
+    } else {
+      r = c === 'claude'
+        ? await grosClaude(texte, demande, surTexte, surOutil)
+        : await grosCodex(texte, demande, surTexte, effortCodex, surOutil);
+    }
+    if (!r.ok && c === 'chatgpt' && effortCodex && r.erreur === 'inconnue' && !demande.annulee) {
+      r = await grosCodex(texte, demande, surTexte, 'low', surOutil); // réglage refusé : on réessaie simplement
+    }
+    if (demande.annulee) return;
+    if (r.ok) {
+      decoupe.finir();
+      await decoupe.attendre();
+      noterEchange(texte, r.texte);
+      aSynchroniser.push({ lui: texte, bob: r.texte });
+      console.log(`[${petit ? 'petit' : 'gros'} ${c}] ${duree()}s`);
+      return emettre({ type: 'fin', ok: true, cerveau: c, mode: petit ? 'rapide' : 'complet', duree: duree(), affichage: lireAffichage() });
+    }
+    if (r.erreur === 'limite') limiteAtteinte[c] = Date.now();
+    dernier = r;
+    if (!['limite', 'connexion', 'codex-absent', 'claude-absent', 'reseau'].includes(r.erreur)) break;
+  }
+  emettre({ type: 'fin', ok: false, erreur: dernier.erreur, duree: duree(), affichage: lireAffichage() });
+}
+
+// =====================================================================
+// Voix (Piper hors ligne, ou voix québécoises Microsoft via edge-tts)
+// =====================================================================
+const VENV_PY = IS_WIN
+  ? path.join(ROOT, '.venv', 'Scripts', 'python.exe')
+  : path.join(ROOT, '.venv', 'bin', 'python');
+const DOSSIER_VOIX = path.join(ROOT, 'voix');
+const DOSSIER_AUDIO = path.join(INTERNE, 'audio');
+fs.mkdirSync(DOSSIER_AUDIO, { recursive: true });
+
+let tts = null, ttsPret = false, ttsTampon = '', ttsCompteur = 0;
+const ttsAttente = new Map();
+const cacheAudio = new Map();   // phrase déjà dite → audio (instantané la 2e fois)
+const enCours = new Map();      // phrase en préparation → promesse
+
+function demarrerTTS() {
+  if (!fs.existsSync(VENV_PY)) {
+    console.log('  Voix locale absente (lance install-voix). Jarvis utilisera la voix du navigateur.');
+    return;
+  }
+  tts = spawn(VENV_PY, [path.join(ROOT, 'tts_bob.py'), DOSSIER_VOIX], { cwd: ROOT });
+  tts.stdout.on('data', (d) => {
+    ttsTampon += d;
+    let i;
+    while ((i = ttsTampon.indexOf('\n')) >= 0) {
+      const ligne = ttsTampon.slice(0, i).trim();
+      ttsTampon = ttsTampon.slice(i + 1);
+      if (!ligne) continue;
+      let msg;
+      try { msg = JSON.parse(ligne); } catch { continue; }
+      if (msg.pret) { ttsPret = true; console.log('  Voix prête.'); prechauffer(); continue; }
+      const cb = ttsAttente.get(msg.id);
+      if (cb) { ttsAttente.delete(msg.id); cb(msg); }
+    }
+  });
+  tts.stderr.on('data', (d) => {
+    const t = String(d).trim();
+    if (t && !/DeprecationWarning|warnings\.warn/.test(t)) console.log('[voix]', t.slice(-300));
+  });
+  tts.on('error', () => { ttsPret = false; tts = null; });
+  tts.on('close', () => {
+    ttsPret = false; tts = null;
+    for (const cb of ttsAttente.values()) cb({ ok: false, erreur: 'arrêt' });
+    ttsAttente.clear();
+  });
+}
+
+function synthetiserBrut(texte, voixBob, vitesse) {
+  return new Promise((resolve) => {
+    if (!tts || !ttsPret) return resolve(null);
+    const [moteur, voix, locuteur] = String(voixBob).split(':');
+    const id = ++ttsCompteur;
+    const ext = moteur === 'edge' ? 'mp3' : 'wav';
+    const sortie = path.join(DOSSIER_AUDIO, `bob-${id}.${ext}`);
+    const minuterie = setTimeout(() => { ttsAttente.delete(id); resolve(null); }, 30000);
+    ttsAttente.set(id, (msg) => {
+      clearTimeout(minuterie);
+      if (!msg.ok) { console.log('[voix] erreur :', msg.erreur); return resolve(null); }
+      try {
+        const audio = fs.readFileSync(sortie);
+        fs.unlink(sortie, () => {});
+        resolve({ audio, type: ext === 'mp3' ? 'audio/mpeg' : 'audio/wav' });
+      } catch { resolve(null); }
+    });
+    tts.stdin.write(JSON.stringify({
+      id, texte, moteur: moteur === 'edge' ? 'edge' : 'piper',
+      voix: voix || 'fr_FR-tom-medium', locuteur: Number(locuteur) || 0, vitesse, sortie
+    }) + '\n');
+  });
+}
+
+function synthetiser(texte, voixBob, vitesse) {
+  const cle = `${voixBob}|${vitesse}|${texte}`;
+  if (cacheAudio.has(cle)) return Promise.resolve(cacheAudio.get(cle));
+  if (enCours.has(cle)) return enCours.get(cle);
+  const p = synthetiserBrut(texte, voixBob, vitesse).then((son) => {
+    enCours.delete(cle);
+    if (son) {
+      cacheAudio.set(cle, son);
+      if (cacheAudio.size > 300) cacheAudio.delete(cacheAudio.keys().next().value);
+    }
+    return son;
+  });
+  enCours.set(cle, p);
+  return p;
+}
+
+// Prépare d'avance les phrases fréquentes
+function prechauffer() {
+  const cfg = lireConfig();
+  if (cfg.voixBob === 'navigateur') return;
+  for (const t of PHRASES_ATTENTE) synthetiser(t, cfg.voixBob, Number(cfg.vitesseVoix) || 1);
+}
+
+// =====================================================================
+// Transcription : Whisper sur l'ordinateur
+// =====================================================================
+let stt = null, sttPret = false, sttTampon = '', sttCompteur = 0, sttInfo = '';
+const sttAttente = new Map();
+
+const majuscule = (t) => String(t || '').charAt(0).toUpperCase() + String(t || '').slice(1);
+function inviteWhisper(cfg) {
+  // Aide Whisper à reconnaître les mots attendus
+  // Écrit comme une vraie transcription en franglais québécois : Whisper garde mieux les mots anglais
+  return `${majuscule(cfg.phraseReveil)}, je voudrais tester le mode transcribe, checker si ça marche live. ` +
+    `On jase en franglais québécois dans le garage. Mots fréquents : ${cfg.vocabulaire || ''}. ${majuscule(cfg.phraseFin)}.`;
+}
+
+function demarrerSTT() {
+  const cfg = lireConfig();
+  if (cfg.reconnaissance === 'navigateur' || !fs.existsSync(VENV_PY)) return;
+  if (!fs.existsSync(path.join(ROOT, 'stt_bob.py'))) return;
+  sttPret = false;
+  const p = spawn(VENV_PY, [path.join(ROOT, 'stt_bob.py'), cfg.sttModele || 'large-v3-turbo', inviteWhisper(cfg), cfg.langueEcoute || 'auto'], { cwd: ROOT });
+  stt = p;
+  p.stdout.on('data', (d) => {
+    sttTampon += d;
+    let i;
+    while ((i = sttTampon.indexOf('\n')) >= 0) {
+      const ligne = sttTampon.slice(0, i).trim();
+      sttTampon = sttTampon.slice(i + 1);
+      if (!ligne) continue;
+      let msg;
+      try { msg = JSON.parse(ligne); } catch { continue; }
+      if ('pret' in msg) {
+        sttPret = !!msg.pret;
+        sttInfo = msg.pret ? `${msg.moteur} ${msg.modele}` : msg.erreur;
+        console.log(msg.pret ? `  Transcription Whisper prête (${sttInfo}).` : `  Whisper indisponible : ${msg.erreur}`);
+        continue;
+      }
+      const cb = sttAttente.get(msg.id);
+      if (cb) { sttAttente.delete(msg.id); cb(msg); }
+    }
+  });
+  p.stderr.on('data', (d) => {
+    const t = String(d).trim();
+    if (/error|exception|traceback/i.test(t)) console.log('[whisper]', t.slice(-300));
+  });
+  p.on('error', () => { sttPret = false; });
+  p.on('close', () => {
+    if (stt === p) { stt = null; sttPret = false; }
+    for (const cb of sttAttente.values()) cb({ ok: false, erreur: 'arrêt' });
+    sttAttente.clear();
+  });
+}
+function redemarrerSTT() {
+  if (stt) { try { stt.kill(); } catch {} stt = null; sttPret = false; }
+  setTimeout(demarrerSTT, 300);
+}
+
+function transcrire(audio) {
+  return new Promise((resolve) => {
+    if (!stt || !sttPret) return resolve({ ok: false, erreur: 'whisper-absent' });
+    const id = ++sttCompteur;
+    const fichier = path.join(DOSSIER_AUDIO, `entree-${id}.wav`);
+    fs.writeFileSync(fichier, audio);
+    const minuterie = setTimeout(() => { sttAttente.delete(id); resolve({ ok: false, erreur: 'delai' }); }, 30000);
+    sttAttente.set(id, (msg) => {
+      clearTimeout(minuterie);
+      fs.unlink(fichier, () => {});
+      resolve(msg);
+    });
+    stt.stdin.write(JSON.stringify({ id, fichier }) + '\n');
+  });
+}
+function lireBinaire(req) {
+  return new Promise((resolve) => {
+    const morceaux = [];
+    let taille = 0;
+    req.on('data', (d) => { taille += d.length; if (taille > 20e6) req.destroy(); else morceaux.push(d); });
+    req.on('end', () => resolve(Buffer.concat(morceaux)));
+  });
+}
+
+// =====================================================================
+// Écran
+// =====================================================================
+const EXT_CANVAS = /\.(html?|svg|png|jpe?g|webp|gif|pdf|md|txt)$/i;
+function listeCanvas() {
+  try {
+    return fs.readdirSync(ECRAN)
+      .filter((n) => EXT_CANVAS.test(n) && n !== 'AFFICHER.txt' && !n.startsWith('.'))
+      .map((n) => ({ fichier: n, date: Math.round(fs.statSync(path.join(ECRAN, n)).mtimeMs) }))
+      .sort((a, b) => b.date - a.date)
+      .slice(0, 12);
+  } catch { return []; }
+}
+function lireAffichage() {
+  const f = path.join(ECRAN, 'AFFICHER.txt');
+  const liste = listeCanvas();
+  try {
+    const nom = path.basename(fs.readFileSync(f, 'utf8').trim());
+    if (!nom) return { fichier: '', version: 0, liste };
+    const cible = path.join(ECRAN, nom);
+    if (!fs.existsSync(cible)) return { fichier: '', version: 0, liste };
+    const v = Math.max(fs.statSync(f).mtimeMs, fs.statSync(cible).mtimeMs);
+    return { fichier: nom, version: Math.round(v), liste };
+  } catch {
+    return { fichier: '', version: 0, liste };
+  }
+}
+
+// Petit convertisseur Markdown → HTML pour les notes du canvas
+function markdownVersHtml(md) {
+  const lignes = echapper(md).split('\n');
+  let html = '', liste = false;
+  const enLigne = (t) => t.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\*(.+?)\*/g, '<i>$1</i>').replace(/`(.+?)`/g, '<code>$1</code>');
+  for (const l of lignes) {
+    const m = l.match(/^(#{1,3})\s+(.*)/);
+    const puce = l.match(/^\s*[-*•]\s+(.*)/) || l.match(/^\s*\d+[.)]\s+(.*)/);
+    if (!puce && liste) { html += '</ul>'; liste = false; }
+    if (m) html += `<h${m[1].length}>${enLigne(m[2])}</h${m[1].length}>`;
+    else if (puce) { if (!liste) { html += '<ul>'; liste = true; } html += `<li>${enLigne(puce[1])}</li>`; }
+    else if (l.trim()) html += `<p>${enLigne(l)}</p>`;
+  }
+  if (liste) html += '</ul>';
+  return html;
+}
+function viderAffichage() {
+  try { fs.writeFileSync(path.join(ECRAN, 'AFFICHER.txt'), '', 'utf8'); } catch {}
+}
+
+// =====================================================================
+// HTTP
+// =====================================================================
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml',
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+  '.webp': 'image/webp', '.pdf': 'application/pdf', '.ico': 'image/x-icon',
+  '.txt': 'text/plain; charset=utf-8', '.md': 'text/plain; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8', '.wasm': 'application/wasm', '.onnx': 'application/octet-stream'
+};
+
+function envoyerJSON(res, code, obj) {
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(obj));
+}
+function lireCorps(req) {
+  return new Promise((resolve) => {
+    let b = '';
+    req.on('data', (d) => { b += d; if (b.length > 1e6) req.destroy(); });
+    req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch { resolve({}); } });
+  });
+}
+function echapper(s) {
+  return s.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+}
+function servirFichier(res, base, relatif) {
+  const cible = path.normalize(path.join(base, relatif));
+  if (!cible.startsWith(base)) { res.writeHead(403); return res.end(); }
+  fs.stat(cible, (err, st) => {
+    if (err || !st.isFile()) { res.writeHead(404); return res.end('Introuvable'); }
+    const ext = path.extname(cible).toLowerCase();
+    if ((base === ECRAN || base === CONVERSATIONS || base === WS) && (ext === '.md' || ext === '.txt')) {
+      const txt = fs.readFileSync(cible, 'utf8');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end(`<!doctype html><meta charset="utf-8"><style>body{font:22px/1.55 -apple-system,"Segoe UI",sans-serif;color:#e8edf5;background:#0b0f17;padding:36px 44px;max-width:900px}h1,h2,h3{line-height:1.2;margin:.8em 0 .4em}h1{font-size:40px}h2{font-size:32px}h3{font-size:26px}li{margin:.3em 0}code{background:#1b2440;padding:2px 6px;border-radius:6px}</style><body>${markdownVersHtml(txt)}</body>`);
+    }
+
+    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream', 'Cache-Control': 'no-store' });
+    fs.createReadStream(cible).pipe(res);
+  });
+}
+
+let demandeCourante = null;
+
+const serveur = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const p = decodeURIComponent(url.pathname);
+
+  try {
+    if (p === '/api/config' && req.method === 'GET') return envoyerJSON(res, 200, lireConfig());
+
+    if (p === '/api/config' && req.method === 'POST') {
+      const corps = await lireCorps(req);
+      const avant = lireConfig();
+      const cfg = { ...avant };
+      for (const k of Object.keys(DEFAULT_CONFIG)) if (k in corps) cfg[k] = corps[k];
+      if (!Array.isArray(cfg.dossiers)) cfg.dossiers = [];
+      cfg.dossiers = cfg.dossiers.map((d) => String(d).trim()).filter(Boolean);
+      ecrireConfig(cfg);
+      if (cfg.modeleClaudeRapide !== avant.modeleClaudeRapide) rapide.redemarrer();
+      if (cfg.voixBob !== avant.voixBob || cfg.vitesseVoix !== avant.vitesseVoix) prechauffer();
+      if (cfg.sttModele !== avant.sttModele || cfg.reconnaissance !== avant.reconnaissance ||
+          cfg.phraseReveil !== avant.phraseReveil || cfg.phraseFin !== avant.phraseFin ||
+          cfg.vocabulaire !== avant.vocabulaire || cfg.langueEcoute !== avant.langueEcoute) redemarrerSTT();
+      return envoyerJSON(res, 200, cfg);
+    }
+
+    if (p === '/api/etat') {
+      if (codexDispo === null || claudeDispo === null) await verifierOutils();
+      return envoyerJSON(res, 200, { codex: codexDispo, claude: claudeDispo, voixLocale: ttsPret, rapide: rapide.pret, whisper: sttPret, whisperInfo: sttInfo });
+    }
+
+    // Question : la réponse arrive en morceaux (une ligne JSON par événement)
+    if (p === '/api/demander' && req.method === 'POST') {
+      const { texte, minuteurs } = await lireCorps(req);
+      if (!texte || !String(texte).trim()) return envoyerJSON(res, 400, { ok: false, erreur: 'vide' });
+      if (Array.isArray(minuteurs)) minuteursActifs = minuteurs.slice(0, 20);
+      // Une nouvelle question remplace celle d'avant
+      if (demandeCourante) demandeCourante.annuler();
+      const annulations = [];
+      const demande = {
+        annulee: false,
+        surAnnulation: (f) => annulations.push(f),
+        annuler() { if (this.annulee) return; this.annulee = true; for (const f of annulations) f(); },
+      };
+      demandeCourante = demande;
+      journal('question', { texte });
+      res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.on('close', () => { if (!res.writableEnded) demande.annuler(); });
+      const emettre = (obj) => {
+        if (obj.type === 'fin' || obj.type === 'attente') journal('reponse.' + obj.type, obj);
+        if (!demande.annulee && !res.writableEnded) res.write(JSON.stringify(obj) + '\n');
+      };
+      try {
+        await traiterDemande(String(texte).trim(), demande, emettre);
+      } catch (e) {
+        console.error(e);
+        emettre({ type: 'fin', ok: false, erreur: 'serveur' });
+      }
+      if (demandeCourante === demande) demandeCourante = null;
+      return res.end();
+    }
+
+    if (p === '/api/journal' && req.method === 'POST') {
+      const { type, donnees } = await lireCorps(req);
+      journal('page.' + String(type || '?'), donnees);
+      return envoyerJSON(res, 200, { ok: true });
+    }
+
+    if (p === '/api/ouvrir' && req.method === 'POST') {
+      const { url } = await lireCorps(req);
+      ouvrirNavigateur(String(url || ''));
+      return envoyerJSON(res, 200, { ok: true });
+    }
+
+    if (p === '/api/annuler' && req.method === 'POST') {
+      if (demandeCourante) demandeCourante.annuler();
+      return envoyerJSON(res, 200, { ok: true });
+    }
+
+    if (p === '/api/transcrire' && req.method === 'POST') {
+      const audio = await lireBinaire(req);
+      const debut = Date.now();
+      const r = await transcrire(audio);
+      const duree = ((Date.now() - debut) / 1000).toFixed(2);
+      const secondes = ((audio.length - 44) / 32000).toFixed(1);
+      if (r.ok) console.log(`[whisper] son ${r.audio}s → calcul ${r.calcul}s (attente+calcul ${duree}s) : ${r.texte || '(rien' + (r.rejet ? ' — ' + r.rejet + ' : ' + r.brut : '') + ')'}`);
+      journal('whisper', { audio_s: secondes, calcul_s: r.calcul, total_s: duree, texte: r.texte, rejet: r.rejet, brut: r.brut,
+        confiance: r.confiance && +r.confiance.toFixed(2), volume: r.volume && +r.volume.toFixed(3), erreur: r.erreur });
+      return envoyerJSON(res, 200, r);
+    }
+
+    if (p === '/api/voix' && req.method === 'POST') {
+      const { texte, voixBob, vitesse } = await lireCorps(req);
+      const cfg = lireConfig();
+      const son = await synthetiser(String(texte || '').slice(0, 2000), voixBob || cfg.voixBob, Number(vitesse) || Number(cfg.vitesseVoix) || 1);
+      if (!son) return envoyerJSON(res, 503, { ok: false });
+      res.writeHead(200, { 'Content-Type': son.type, 'Cache-Control': 'no-store' });
+      return res.end(son.audio);
+    }
+
+    if (p === '/api/nouvelle-conversation' && req.method === 'POST') {
+      if (demandeCourante) demandeCourante.annuler();
+      const echanges = historique.slice();
+      historique = [];
+      aSynchroniser = [];
+      conversation = null;
+      if (echanges.length) {
+        // Jarvis retient l'essentiel, puis le cerveau rapide redémarre avec la mémoire à jour
+        resumerConversation(echanges, lireConfig()).then(() => rapide.redemarrer());
+      }
+      return envoyerJSON(res, 200, { ok: true });
+    }
+
+    if (p === '/api/conversations' && req.method === 'GET') {
+      return envoyerJSON(res, 200, { conversations: listeConversations() });
+    }
+
+    if (p === '/api/conversations/reprendre' && req.method === 'POST') {
+      const { fichier } = await lireCorps(req);
+      try {
+        const c = lireConversation(fichier);
+        if (demandeCourante) demandeCourante.annuler();
+        historique = c.echanges.slice(-20);
+        aSynchroniser = c.echanges.slice(-6); // le cerveau rapide reçoit la fin de cette conversation
+        conversation = { fichier: path.basename(fichier), titre: c.titre };
+        journal('reprise', { fichier, echanges: c.echanges.length });
+        return envoyerJSON(res, 200, { ok: true, titre: c.titre, echanges: c.echanges.length });
+      } catch { return envoyerJSON(res, 404, { ok: false }); }
+    }
+
+    if (p === '/api/ecran' && req.method === 'GET') return envoyerJSON(res, 200, lireAffichage());
+    if (p === '/api/ecran/fermer' && req.method === 'POST') { viderAffichage(); return envoyerJSON(res, 200, { ok: true }); }
+
+    if (p.startsWith('/ecran/')) return servirFichier(res, ECRAN, p.slice('/ecran/'.length));
+    if (p.startsWith('/conversations/')) return servirFichier(res, CONVERSATIONS, p.slice('/conversations/'.length));
+    if (p === '/memoire') return servirFichier(res, WS, 'MEMOIRE.md');
+
+    return servirFichier(res, PUBLIC, p === '/' ? 'index.html' : p.slice(1));
+  } catch (e) {
+    console.error(e);
+    if (!res.headersSent) return envoyerJSON(res, 500, { ok: false, erreur: 'serveur' });
+    try { res.end(); } catch {}
+  }
+});
+
+function quitter() {
+  try { if (tts) tts.kill(); } catch {}
+  try { if (stt) stt.kill(); } catch {}
+  rapide.arreter();
+  for (const p of processusEnCours) tuerProc(p);
+  process.exit(0);
+}
+process.on('SIGINT', quitter);
+process.on('SIGTERM', quitter);
+
+serveur.on('error', (e) => {
+  if (e.code === 'EADDRINUSE') {
+    console.log('\n  ⚠ Jarvis roule déjà dans une autre fenêtre du Terminal.');
+    console.log(IS_WIN ? '  Ferme l\'autre fenêtre noire de Jarvis, puis relance.\n'
+      : '  Ferme-le là-bas (Ctrl + C), ou tape :  lsof -ti:' + PORT + ' | xargs kill   puis relance.\n');
+    process.exit(1);
+  }
+  throw e;
+});
+
+const VERSION = (() => { try { return fs.readFileSync(path.join(ROOT, 'VERSION.txt'), 'utf8').trim(); } catch { return '?'; } })();
+journal('demarrage', { version: VERSION, windows: IS_WIN });
+serveur.listen(PORT, '127.0.0.1', async () => {
+  await verifierOutils();
+  console.log('');
+  console.log('  Jarvis est prêt →  http://localhost:' + PORT);
+  console.log('  Ouvre cette adresse dans Google Chrome (ou Edge sur Windows).');
+  console.log(codexDispo ? `  ChatGPT (Codex) trouvé : ${codexVersion}` : (IS_WIN ? '  ⚠ Codex (ChatGPT) introuvable : relance INSTALLER.bat'
+    : '  ⚠ Codex (ChatGPT) introuvable :  sudo npm install -g @openai/codex   puis :  codex login'));
+  if (claudeDispo) console.log(`  Claude Code trouvé : ${claudeVersion}`);
+  else if (!IS_WIN) console.log('  ⚠ Claude Code introuvable :  sudo npm install -g @anthropic-ai/claude-code   puis :  claude');
+  const cfg = lireConfig();
+  if (claudeDispo && cfg.cerveau !== 'chatgpt' && cfg.modeVitesse !== 'complet') rapide.demarrer();
+  demarrerTTS();
+  demarrerSTT();
+  console.log('');
+  // Windows (icône JARVIS) : ouvre Jarvis dans sa propre fenêtre Edge
+  if (IS_WIN && process.env.JARVIS_OUVRIR) {
+    try {
+      spawn('cmd', ['/c', `start "" msedge --app=http://localhost:${PORT} --start-maximized`],
+        { windowsVerbatimArguments: true, windowsHide: true, detached: true, stdio: 'ignore' }).unref();
+    } catch {}
+  }
+});

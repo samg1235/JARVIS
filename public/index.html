@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Jarvis</title>
+  <link rel="icon" href="/jarvis.ico">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="etat-off">
+  <div class="fond">
+    <div class="halo halo-gauche"></div>
+    <div class="halo halo-droite"></div>
+    <div class="etoiles"></div>
+  </div>
+
+  <header class="entete">
+    <div class="salut">
+      <div class="salut-titre"><span id="salutation">Bonjour</span> <span id="nom">Sylvain</span></div>
+      <div class="salut-date" id="date"></div>
+    </div>
+    <div class="entete-droite">
+      <div class="horloge" id="horloge">--:--</div>
+      <button class="icone" id="btnClavier" title="Écrire à Jarvis" aria-label="Écrire à Jarvis">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6 10h.01M9.5 10h.01M13 10h.01M16.5 10h.01M7.5 14h9"/></svg>
+      </button>
+      <button class="icone" id="btnHistorique" title="Historique et mémoire" aria-label="Historique">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3.5 12a8.5 8.5 0 1 0 2.5-6"/><path d="M3 4v4h4"/><path d="M12 7.5V12l3 2"/></svg>
+      </button>
+      <button class="icone" id="btnCanvas" title="Canvas" aria-label="Canvas">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M13 4v16"/></svg>
+      </button>
+      <button class="icone" id="btnReglages" title="Réglages" aria-label="Réglages">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v0a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="scene" id="scene">
+    <section class="colonne-bob">
+
+      <div class="vague-zone">
+        <canvas id="vague"></canvas>
+      </div>
+
+      <div class="message">
+        <div class="message-principal" id="statut">Jarvis est en pause</div>
+        <div class="message-sous" id="sousStatut">Appuie sur le micro pour activer Jarvis</div>
+      </div>
+
+
+      <div class="boutons-bob" id="boutons">
+        <button class="bouton" id="btnA"></button>
+        <button class="bouton" id="btnB"></button>
+      </div>
+
+      <div class="activite" id="activite"></div>
+      <div class="indice" id="indice"></div>
+      <div class="entendu" id="entendu"></div>
+
+      <div class="echange" id="echange">
+        <div class="ligne ligne-lui" id="ligneLui"></div>
+        <div class="ligne ligne-bob" id="ligneBob"></div>
+        <div class="cerveau" id="cerveau"></div>
+      </div>
+    </section>
+
+    <section class="ecran" id="ecran" hidden>
+      <div class="poignee" id="poignee" title="Glisser pour élargir"></div>
+      <div class="ecran-barre">
+        <div class="onglets" id="onglets"></div>
+        <button class="icone petit" id="btnAgrandir" title="Agrandir" aria-label="Agrandir">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+        </button>
+        <button class="icone petit" id="btnFermerEcran" title="Fermer le canvas" aria-label="Fermer le canvas">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <iframe id="ecranCadre" title="Canvas de Jarvis"></iframe>
+    </section>
+  </main>
+
+  <!-- Minuteurs et rappels -->
+  <div class="minuteurs" id="minuteurs"></div>
+
+  <!-- Musique et vidéos (YouTube) -->
+  <div class="lecteur" id="lecteur" hidden>
+    <div class="lecteur-barre">
+      <span class="lecteur-titre" id="lecteurTitre"></span>
+      <button class="icone petit" id="btnLecteurPause" title="Pause / jouer" aria-label="Pause">⏸</button>
+      <button class="icone petit" id="btnLecteurTaille" title="Agrandir / réduire" aria-label="Agrandir">⤢</button>
+      <button class="icone petit" id="btnLecteurFermer" title="Arrêter" aria-label="Arrêter">✕</button>
+    </div>
+    <div class="lecteur-corps" id="lecteurCorps"><div id="lecteurVideo"></div></div>
+  </div>
+
+  <form class="clavier" id="formTexte" autocomplete="off" hidden>
+    <input id="champTexte" placeholder="Écrire à Jarvis (pour tester sans parler)…">
+  </form>
+
+  <div class="avertissement" id="avertissement" hidden></div>
+
+  <!-- Historique -->
+  <div class="voile" id="voileHistorique" hidden>
+    <div class="reglages historique">
+      <div class="historique-tete">
+        <h2>Conversations</h2>
+        <button type="button" class="secondaire" id="btnMemoire">Ce que Jarvis se rappelle</button>
+      </div>
+      <div class="liste-conversations" id="listeConversations"></div>
+      <div class="boutons"><span class="espace"></span><button type="button" class="secondaire" id="btnFermerHistorique">Fermer</button></div>
+    </div>
+  </div>
+
+  <!-- Réglages -->
+  <div class="voile" id="voile" hidden>
+    <form class="reglages" id="formReglages">
+      <h2>Réglages</h2>
+
+      <div class="deux">
+        <label>Ton nom
+          <input name="nom" required>
+        </label>
+        <label>Ta ville (météo)
+          <input name="ville" placeholder="ex. Saint-Hyacinthe">
+        </label>
+      </div>
+
+      <div class="deux">
+        <label>Voix de Jarvis
+          <select name="voixBob">
+            <option value="edge:fr-CA-AntoineNeural">Antoine (homme, Québec)</option>
+            <option value="edge:fr-CA-JeanNeural">Jean (homme, Québec)</option>
+            <option value="edge:fr-CA-ThierryNeural">Thierry (homme, Québec)</option>
+            <option value="edge:fr-CA-SylvieNeural">Sylvie (femme, Québec)</option>
+            <option value="piper:fr_FR-tom-medium:0">Tom (hors ligne)</option>
+            <option value="piper:fr_FR-siwis-medium:0">Siwis (hors ligne)</option>
+            <option value="navigateur">Voix du navigateur</option>
+          </select>
+        </label>
+        <label>Vitesse de la voix
+          <input name="vitesseVoix" type="number" step="0.05" min="0.6" max="1.6">
+        </label>
+      </div>
+
+      <div class="deux">
+        <label>Qui répond ?
+          <select name="cerveau">
+            <option value="auto-claude">Claude (ChatGPT si plus de crédits)</option>
+            <option value="auto-chatgpt">ChatGPT (Claude si plus de crédits)</option>
+            <option value="claude">Claude seulement</option>
+            <option value="chatgpt">ChatGPT seulement</option>
+          </select>
+        </label>
+        <label>Comment Jarvis t'entend
+          <select name="reconnaissance">
+            <option value="auto">Whisper, sur l'ordi</option>
+            <option value="navigateur">Le navigateur (Chrome ou Edge)</option>
+          </select>
+        </label>
+      </div>
+
+      <details class="avance">
+        <summary>Réglages avancés</summary>
+        <label class="case"><input type="checkbox" name="reveilVocal"> Réveiller Jarvis en disant une phrase (au lieu du bouton)</label>
+        <div class="deux">
+          <label>Phrase pour réveiller Jarvis
+            <input name="phraseReveil" placeholder="bonjour jarvis">
+          </label>
+          <label>Phrase pour terminer
+            <input name="phraseFin" placeholder="merci">
+          </label>
+        </div>
+        <div class="deux">
+          <label>Vitesse des réponses
+            <select name="modeVitesse">
+              <option value="auto">Auto</option>
+              <option value="rapide">Toujours rapide</option>
+              <option value="complet">Toujours complet</option>
+            </select>
+          </label>
+          <label>Gros modèle Claude
+            <select name="modeleClaude">
+              <option value="sonnet">Sonnet</option>
+              <option value="haiku">Haiku</option>
+              <option value="opus">Opus</option>
+            </select>
+          </label>
+        </div>
+        <div class="deux">
+          <label>Modèle Whisper
+            <select name="sttModele">
+              <option value="large-v3-turbo">Large v3 turbo</option>
+              <option value="medium">Medium</option>
+              <option value="small">Small</option>
+            </select>
+          </label>
+          <label>Silence de fin de phrase (ms)
+            <input name="silenceFinMs" type="number" min="300" max="2000" step="50">
+          </label>
+        </div>
+        <label>Langue de l'écoute (Whisper)
+          <select name="langueEcoute">
+            <option value="auto">Français ou anglais (détecte chaque phrase)</option>
+            <option value="fr">Toujours français</option>
+          </select>
+        </label>
+        <label>Mots à bien reconnaître (séparés par des virgules)
+          <textarea name="vocabulaire" rows="2"></textarea>
+        </label>
+        <div class="deux">
+          <label>Réflexion de ChatGPT
+            <select name="reflexion">
+              <option value="minimal">Minimale</option>
+              <option value="low">Basse</option>
+              <option value="medium">Moyenne</option>
+              <option value="high">Haute</option>
+            </select>
+          </label>
+          <label>Fermer après (s de silence, 0 = jamais)
+            <input name="fermetureAutoSec" type="number" min="0" step="10">
+          </label>
+        </div>
+        <label>Voix du navigateur
+          <select name="voix" id="choixVoix"></select>
+        </label>
+        <label>Dossiers que Jarvis peut consulter (un par ligne)
+          <textarea name="dossiers" rows="2" placeholder="/Users/sylvain/Documents/Plans"></textarea>
+        </label>
+        <label>Modèle ChatGPT (vide = par défaut)
+          <input name="modele">
+        </label>
+      </details>
+
+      <div class="boutons">
+        <button type="button" class="secondaire" id="btnTesterVoix">Tester la voix</button>
+        <span class="espace"></span>
+        <button type="button" class="secondaire" id="btnAnnuler">Annuler</button>
+        <button type="submit" class="primaire">Enregistrer</button>
+      </div>
+    </form>
+  </div>
+
+  <script src="vad/ort.min.js"></script>
+  <script src="vad/bundle.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+# Jamais publié : réglages, mémoire, conversations, fichiers de l'ordi
+config.json
+bob/MEMOIRE.md
+bob/conversations/
+bob/documents/
+bob/ecran/
+bob/.bob/
+.venv/
+voix/
+__pycache__/
+node_modules/
+_to_delete/
+outils/dernier-test.txt
+*.zip
+.DS_Store
+# anciens fichiers Windows remplacés par INSTALLER.bat / JARVIS.bat
+start.bat
+install-voix.bat
+install-ecoute.bat
