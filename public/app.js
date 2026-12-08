@@ -693,6 +693,8 @@ async function poserQuestion(texte, { anticipee = false } = {}) {
       }
       if (!ev.ok) {
         const msg = MESSAGES_ERREUR[ev.erreur] || 'Oups, j\'ai eu un problème. Peux-tu répéter ?';
+        // Le détail technique s'affiche en petit (pas lu à voix haute) pour pouvoir le corriger
+        if (ev.detail) $('cerveau').textContent = `Erreur : ${ev.detail}`;
         $('ligneBob').textContent = msg;
         $('ligneBob').classList.add('visible');
         direPhrase(msg);

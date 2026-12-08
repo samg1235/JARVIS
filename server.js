@@ -119,6 +119,12 @@ function journal(type, donnees) {
   } catch {}
 }
 
+function detailErreur(tout) {
+  const lignes = String(tout || '').split('\n').map((l) => l.trim()).filter(Boolean)
+    .filter((l) => !/^\{/.test(l) || /error|message/i.test(l));
+  const utile = lignes.reverse().find((l) => /error|erreur|failed|denied|refus|not |invalid|unknown|unsupported|sandbox|model/i.test(l)) || lignes[0] || '';
+  return utile.replace(/\s+/g, ' ').slice(0, 300);
+}
 function classerErreur(tout) {
   tout = String(tout || '').toLowerCase();
   if (/usage limit|rate limit|429|quota|limit reached|hit your limit|limite|out of credits|credit balance/.test(tout)) return 'limite';
@@ -565,24 +571,48 @@ async function grosClaude(texte, demande, surTexte, surOutil = () => {}) {
   if (!erreurRes && ERREURS_CLAUDE.some((e) => reponse.toLowerCase().startsWith(e))) erreurRes = reponse;
   if (!erreurRes && reponse) { surTexte(reponse); return { ok: true, texte: reponse }; }
   console.log('[gros claude] erreur :', (erreurRes + ' ' + r.stderr).slice(-500));
-  return { ok: false, erreur: classerErreur(erreurRes + ' ' + r.stderr + ' ' + r.stdout) };
+  return { ok: false, erreur: classerErreur(erreurRes + ' ' + r.stderr + ' ' + r.stdout), detail: detailErreur(erreurRes + '\n' + r.stderr + '\n' + r.stdout) };
 }
 
 let miniIndisponible = false; // le petit modèle a été refusé : on n'insiste plus
-async function grosCodex(texte, demande, surTexte, effortForce, surOutil = () => {}, petit = false) {
-  const cfg = lireConfig();
-  const sortie = path.join('.bob', `reponse-${Date.now()}.txt`); // relatif au dossier de travail
-  const effort = effortForce || cfg.reflexion || 'low';
-  const args = ['exec', '--json', '--skip-git-repo-check', '--ephemeral', '-o', sortie,
-    '-c', 'approval_policy="never"',
-    '-c', `sandbox_mode="${IS_WIN && cfg.sandboxWindows === 'complet' ? 'danger-full-access' : 'workspace-write'}"`,
-    '-c', `model_reasoning_effort="${effort}"`];
-  if (!petit) args.push('-c', 'web_search="live"');
-  // Windows : bac à sable natif sans droits administrateur
-  if (IS_WIN && cfg.sandboxWindows !== 'complet') args.push('-c', 'windows.sandbox="unelevated"');
+
+// Auto-réparation : si Codex refuse un réglage (version différente, Windows…), on essaie
+// des réglages de plus en plus simples et on garde le premier qui marche pour les fois suivantes.
+const PROFILS_CODEX = [
+  {},
+  { sansBacWindows: true },
+  ...(IS_WIN ? [{ sansBacWindows: true, plein: true }] : []),
+  { sansBacWindows: true, plein: IS_WIN, sansEffort: true },
+  { sansBacWindows: true, plein: IS_WIN, sansEffort: true, sansWeb: true },
+  { sansBacWindows: true, plein: IS_WIN, sansEffort: true, sansWeb: true, sansEphemere: true },
+];
+const FICHIER_PROFIL = path.join(INTERNE, 'codex-profil.json');
+const VERSION_JARVIS = (() => { try { return fs.readFileSync(path.join(ROOT, 'VERSION.txt'), 'utf8').trim(); } catch { return '?'; } })();
+let profilCodex = 0;
+try {
+  const p = JSON.parse(fs.readFileSync(FICHIER_PROFIL, 'utf8'));
+  // Nouvelle version de Jarvis : on réessaie les meilleurs réglages
+  if (p.version === VERSION_JARVIS) profilCodex = Math.min(PROFILS_CODEX.length - 1, p.profil || 0);
+} catch {}
+
+function argsCodex(profil, cfg, sortie, effort, petit) {
+  const plein = profil.plein || (IS_WIN && cfg.sandboxWindows === 'complet');
+  const args = ['exec', '--json', '--skip-git-repo-check'];
+  if (!profil.sansEphemere) args.push('--ephemeral');
+  args.push('-o', sortie, '-c', 'approval_policy="never"',
+    '-c', `sandbox_mode="${plein ? 'danger-full-access' : 'workspace-write'}"`);
+  if (!profil.sansEffort) args.push('-c', `model_reasoning_effort="${effort}"`);
+  if (!petit && !profil.sansWeb) args.push('-c', 'web_search="live"');
+  if (IS_WIN && !plein && !profil.sansBacWindows) args.push('-c', 'windows.sandbox="unelevated"'); // bac à sable sans droits admin
   const modele = petit ? cfg.modeleChatgptRapide : cfg.modele;
   if (modele) args.push('-m', modele);
   args.push('-');
+  return args;
+}
+
+async function grosCodex(texte, demande, surTexte, effortForce, surOutil = () => {}, petit = false) {
+  const cfg = lireConfig();
+  const effort = effortForce || cfg.reflexion || 'low';
   let tampon = '';
   const lire = (d) => {
     tampon += d;
@@ -603,24 +633,47 @@ async function grosCodex(texte, demande, surTexte, effortForce, surOutil = () =>
       if (item.type === 'file_change' && /ecran/.test(JSON.stringify(item))) surOutil({ genre: 'canvas', texte: '' });
     }
   };
-  let prompt = promptComplet(texte, cfg);
-  if (petit) prompt = 'Tu es le PETIT modèle de Jarvis (rapide, sans Internet). Si la demande a besoin d\'Internet (nouvelles, météo, prix, horaires), ' +
+  const consignePetit = 'Tu es le PETIT modèle de Jarvis (rapide, sans Internet). Si la demande a besoin d\'Internet (nouvelles, météo, prix, horaires), ' +
     'du canvas, de fichiers, d\'un plan ou d\'un long travail, réponds SEULEMENT [GROS] et rien d\'autre. ' +
-    'Sinon réponds toi-même (rappels, minuteurs, musique, calculs, conversions, conseils : oui).\n\n' + prompt;
-  const r = await lancer('codex', args, prompt, demande, lire);
-  if (r.absent) { codexDispo = false; return { ok: false, erreur: 'codex-absent' }; }
-  if (demande.annulee) return { ok: false, erreur: 'annulee' };
-  let reponse = '';
-  try { reponse = fs.readFileSync(path.join(WS, sortie), 'utf8').trim(); fs.unlink(path.join(WS, sortie), () => {}); } catch {}
-  if (!reponse) {
-    for (const ligne of r.stdout.split('\n')) {
-      try { const ev = JSON.parse(ligne); if (ev.item && ev.item.type === 'agent_message' && ev.item.text) reponse = ev.item.text.trim(); } catch {}
+    'Sinon réponds toi-même (rappels, minuteurs, musique, calculs, conversions, conseils : oui).\n\n';
+
+  let derniere = { ok: false, erreur: 'inconnue', detail: '' };
+  for (let p = profilCodex; p < PROFILS_CODEX.length; p++) {
+    if (petit && miniIndisponible) petit = false;
+    const sortie = path.join('.bob', `reponse-${Date.now()}.txt`); // relatif au dossier de travail
+    const args = argsCodex(PROFILS_CODEX[p], cfg, sortie, effort, petit);
+    const prompt = (petit ? consignePetit : '') + promptComplet(texte, cfg);
+    tampon = '';
+    const r = await lancer('codex', args, prompt, demande, lire);
+    if (r.absent) { codexDispo = false; return { ok: false, erreur: 'codex-absent' }; }
+    if (demande.annulee) return { ok: false, erreur: 'annulee' };
+    let reponse = '';
+    try { reponse = fs.readFileSync(path.join(WS, sortie), 'utf8').trim(); fs.unlink(path.join(WS, sortie), () => {}); } catch {}
+    if (!reponse) {
+      for (const ligne of r.stdout.split('\n')) {
+        try { const ev = JSON.parse(ligne); if (ev.item && ev.item.type === 'agent_message' && ev.item.text) reponse = ev.item.text.trim(); } catch {}
+      }
     }
+    if (reponse) {
+      if (p !== profilCodex) {
+        profilCodex = p;
+        try { fs.writeFileSync(FICHIER_PROFIL, JSON.stringify({ profil: p, version: VERSION_JARVIS, reglages: PROFILS_CODEX[p] })); } catch {}
+        journal('codex.repare', { profil: p, reglages: PROFILS_CODEX[p] });
+        console.log(`[chatgpt] réparé : réglages n° ${p} gardés pour la suite`);
+      }
+      if (petit && /^\s*\[\s*GROS/i.test(reponse)) return { ok: false, erreur: 'gros' };
+      surTexte(reponse);
+      return { ok: true, texte: reponse, petit };
+    }
+    const tout = r.stderr + '\n' + r.stdout;
+    derniere = { ok: false, erreur: classerErreur(tout), detail: detailErreur(tout) };
+    console.log(`[${petit ? 'petit' : 'gros'} chatgpt] erreur (réglages n° ${p}) :`, tout.slice(-400));
+    journal('codex.erreur', { petit, profil: p, sortie: tout.slice(-2000) });
+    if (derniere.erreur !== 'inconnue') return derniere; // limite, connexion, réseau : rien à réparer ici
+    // Le petit modèle est refusé : on le laisse tomber et on réessaie avec les mêmes réglages
+    if (petit && /model/i.test(tout)) { miniIndisponible = true; p--; continue; }
   }
-  if (reponse && petit && /^\s*\[\s*GROS/i.test(reponse)) return { ok: false, erreur: 'gros' };
-  if (reponse) { surTexte(reponse); return { ok: true, texte: reponse }; }
-  console.log(`[${petit ? 'petit' : 'gros'} chatgpt] erreur :`, (r.stderr || r.stdout).slice(-500));
-  return { ok: false, erreur: classerErreur(r.stderr + r.stdout) };
+  return derniere;
 }
 
 // =====================================================================
@@ -837,11 +890,8 @@ async function traiterDemande(texte, demande, emettre) {
     let petit = c === 'chatgpt' && effortCodex === 'minimal' && cfg.modeleChatgptRapide && !miniIndisponible;
     if (petit) {
       r = await grosCodex(texte, demande, surTexte, 'low', surOutil, true);
-      if (!r.ok && r.erreur === 'inconnue' && !demande.annulee) {
-        console.log(`[petit chatgpt] « ${cfg.modeleChatgptRapide} » refusé : modèle par défaut à la place`);
-        miniIndisponible = true; petit = false;
-        r = await grosCodex(texte, demande, surTexte, effortCodex, surOutil);
-      } else if (!r.ok && r.erreur === 'gros' && !demande.annulee) {
+      if (r.ok) petit = r.petit; // false si le petit modèle a été refusé en route
+      else if (r.erreur === 'gros' && !demande.annulee) {
         // Le petit modèle passe la main : le gros fait la demande au complet
         emettre({ type: 'attente', texte: PHRASES_ATTENTE[Math.floor(Math.random() * PHRASES_ATTENTE.length)] });
         petit = false;
@@ -850,10 +900,7 @@ async function traiterDemande(texte, demande, emettre) {
     } else {
       r = c === 'claude'
         ? await grosClaude(texte, demande, surTexte, surOutil)
-        : await grosCodex(texte, demande, surTexte, effortCodex, surOutil);
-    }
-    if (!r.ok && c === 'chatgpt' && effortCodex && r.erreur === 'inconnue' && !demande.annulee) {
-      r = await grosCodex(texte, demande, surTexte, 'low', surOutil); // réglage refusé : on réessaie simplement
+        : await grosCodex(texte, demande, surTexte, effortCodex === 'minimal' ? 'low' : effortCodex, surOutil);
     }
     if (demande.annulee) return;
     if (r.ok) {
@@ -868,7 +915,7 @@ async function traiterDemande(texte, demande, emettre) {
     dernier = r;
     if (!['limite', 'connexion', 'codex-absent', 'claude-absent', 'reseau'].includes(r.erreur)) break;
   }
-  emettre({ type: 'fin', ok: false, erreur: dernier.erreur, duree: duree(), affichage: lireAffichage() });
+  emettre({ type: 'fin', ok: false, erreur: dernier.erreur, detail: dernier.detail || '', duree: duree(), affichage: lireAffichage() });
 }
 
 // =====================================================================
