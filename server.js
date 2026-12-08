@@ -1252,6 +1252,8 @@ const serveur = http.createServer(async (req, res) => {
       return envoyerJSON(res, 200, { ok: true });
     }
 
+    if (p === '/api/ping') return envoyerJSON(res, 200, { ok: true }); // le lanceur vérifie que le moteur répond
+
     if (p === '/api/quitter' && req.method === 'POST') {
       envoyerJSON(res, 200, { ok: true });
       setTimeout(quitter, 200);

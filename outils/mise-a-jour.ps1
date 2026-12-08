@@ -1,5 +1,5 @@
 # Met Jarvis a jour depuis GitHub. Garde les reglages, la memoire et les conversations.
-param([switch]$Auto, [switch]$Verifier)
+param([switch]$Auto, [switch]$Verifier, [switch]$Forcer)
 $ProgressPreference = 'SilentlyContinue'   # la barre de progression rend les telechargements tres lents
 $racine = Split-Path -Parent $PSScriptRoot
 $fichierUrl = Join-Path $racine 'mise-a-jour.txt'
@@ -17,7 +17,7 @@ try {
   $distante = (Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/$proprio/$depot/main/VERSION.txt" -TimeoutSec 8).Content.Trim()
   $fv = Join-Path $racine 'VERSION.txt'
   $locale = if (Test-Path $fv) { (Get-Content $fv -Raw).Trim() } else { '' }
-  if ($distante -eq $locale) { if (-not $Auto) { Write-Host "Jarvis est deja a jour ($locale)." }; exit 0 }
+  if ($distante -eq $locale -and -not $Forcer) { if (-not $Auto) { Write-Host "Jarvis est deja a jour ($locale)." }; exit 0 }
   if ($Verifier) { exit 10 }   # une nouvelle version existe (sans la telecharger)
   Write-Host "Nouvelle version de Jarvis ($distante). Installation..."
   New-Item -ItemType Directory $tmp | Out-Null
