@@ -1,0 +1,50 @@
+# Ouvre Jarvis comme une application : le moteur roule cache, la fenetre s'ouvre.
+#   -Fond    : demarre seulement le moteur (au demarrage de l'ordi), sans ouvrir la fenetre
+#   -SansMaj : ne verifie pas les mises a jour (deja fait)
+param([switch]$Fond, [switch]$SansMaj)
+$racine = Split-Path -Parent $PSScriptRoot
+$adresse = 'http://localhost:4321'
+$env:Path = "$env:ProgramFiles\nodejs;$env:APPDATA\npm;$env:Path"
+
+function EnMarche {
+  try { Invoke-WebRequest -UseBasicParsing "$adresse/api/etat" -TimeoutSec 2 | Out-Null; return $true } catch { return $false }
+}
+function Arreter {
+  try { Invoke-WebRequest -UseBasicParsing -Method Post "$adresse/api/quitter" -TimeoutSec 3 | Out-Null } catch {}
+  Start-Sleep -Seconds 2
+  Get-NetTCPConnection -LocalPort 4321 -State Listen -ErrorAction SilentlyContinue |
+    ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }
+}
+function Demarrer {
+  $journal = Join-Path $racine 'bob\.bob\serveur.log'
+  New-Item -ItemType Directory -Force (Split-Path $journal) | Out-Null
+  Start-Process -FilePath $env:ComSpec -ArgumentList "/c node server.js > `"$journal`" 2>&1" -WorkingDirectory $racine -WindowStyle Hidden
+  for ($i = 0; $i -lt 60; $i++) {
+    Start-Sleep -Milliseconds 500
+    if (EnMarche) { return $true }
+  }
+  return $false
+}
+
+$marche = EnMarche
+
+# Nouvelle version sur GitHub ? On arrete, on met a jour, on repart.
+if (-not $SansMaj) {
+  & "$PSScriptRoot\mise-a-jour.ps1" -Auto -Verifier
+  if ($LASTEXITCODE -eq 10) {
+    if ($marche) { Arreter; $marche = $false }
+    & "$PSScriptRoot\mise-a-jour.ps1" -Auto
+  }
+}
+
+if (-not $marche) {
+  if (-not (Demarrer)) {
+    Add-Type -AssemblyName PresentationFramework
+    [System.Windows.MessageBox]::Show("Jarvis n'a pas pu demarrer.`nRedemarre l'ordinateur et reessaie.`n`nDetails : $racine\bob\.bob\serveur.log", 'JARVIS') | Out-Null
+    exit 1
+  }
+}
+
+if (-not $Fond) {
+  Start-Process msedge "--app=$adresse --start-maximized"
+}

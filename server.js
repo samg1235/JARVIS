@@ -83,7 +83,7 @@ function verifier(commande) {
   return new Promise((resolve) => {
     let out = '';
     let p;
-    try { p = spawn(commande, ['--version'], { shell: IS_WIN }); } catch { return resolve({ ok: false }); }
+    try { p = spawn(commande, ['--version'], { shell: IS_WIN, windowsHide: true }); } catch { return resolve({ ok: false }); }
     p.stdout.on('data', (d) => (out += d));
     p.on('error', () => resolve({ ok: false }));
     p.on('close', (code) => resolve({ ok: code === 0, version: out.trim() }));
@@ -389,7 +389,7 @@ class ClaudeChaud {
     this.arretVoulu = false;
     this.debut = Date.now();
     let p;
-    try { p = spawn('claude', args, { cwd: WS, shell: IS_WIN, env: process.env }); } catch { return; }
+    try { p = spawn('claude', args, { cwd: WS, shell: IS_WIN, env: process.env, windowsHide: true }); } catch { return; }
     this.proc = p;
     this.tampon = '';
     let erreurs = '';
@@ -481,7 +481,7 @@ function promptComplet(texte, cfg) {
 function lancer(commande, args, entree, demande, surSortie) {
   return new Promise((resolve) => {
     let stdout = '', stderr = '', fini = false, p;
-    try { p = spawn(commande, args, { cwd: WS, shell: IS_WIN, env: process.env }); }
+    try { p = spawn(commande, args, { cwd: WS, shell: IS_WIN, env: process.env, windowsHide: true }); }
     catch { return resolve({ absent: true }); }
     processusEnCours.add(p);
     const tuer = () => tuerProc(p);
@@ -891,7 +891,7 @@ function demarrerTTS() {
     console.log('  Voix locale absente (lance install-voix). Jarvis utilisera la voix du navigateur.');
     return;
   }
-  tts = spawn(VENV_PY, [path.join(ROOT, 'tts_bob.py'), DOSSIER_VOIX], { cwd: ROOT });
+  tts = spawn(VENV_PY, [path.join(ROOT, 'tts_bob.py'), DOSSIER_VOIX], { cwd: ROOT, windowsHide: true });
   tts.stdout.on('data', (d) => {
     ttsTampon += d;
     let i;
@@ -984,7 +984,7 @@ function demarrerSTT() {
   if (cfg.reconnaissance === 'navigateur' || !fs.existsSync(VENV_PY)) return;
   if (!fs.existsSync(path.join(ROOT, 'stt_bob.py'))) return;
   sttPret = false;
-  const p = spawn(VENV_PY, [path.join(ROOT, 'stt_bob.py'), cfg.sttModele || 'large-v3-turbo', inviteWhisper(cfg), cfg.langueEcoute || 'auto'], { cwd: ROOT });
+  const p = spawn(VENV_PY, [path.join(ROOT, 'stt_bob.py'), cfg.sttModele || 'large-v3-turbo', inviteWhisper(cfg), cfg.langueEcoute || 'auto'], { cwd: ROOT, windowsHide: true });
   stt = p;
   p.stdout.on('data', (d) => {
     sttTampon += d;
@@ -1204,6 +1204,12 @@ const serveur = http.createServer(async (req, res) => {
       return envoyerJSON(res, 200, { ok: true });
     }
 
+    if (p === '/api/quitter' && req.method === 'POST') {
+      envoyerJSON(res, 200, { ok: true });
+      setTimeout(quitter, 200);
+      return;
+    }
+
     if (p === '/api/ouvrir' && req.method === 'POST') {
       const { url } = await lireCorps(req);
       ouvrirNavigateur(String(url || ''));
@@ -1317,7 +1323,19 @@ serveur.listen(PORT, '127.0.0.1', async () => {
   demarrerTTS();
   demarrerSTT();
   console.log('');
-  // Windows (icône JARVIS) : ouvre Jarvis dans sa propre fenêtre Edge
+  // Windows : icônes JARVIS (Bureau, menu Démarrer, démarrage de l'ordi) à jour pour cette version
+  if (IS_WIN) {
+    const marque = path.join(INTERNE, 'raccourcis.txt');
+    let fait = '';
+    try { fait = fs.readFileSync(marque, 'utf8').trim(); } catch {}
+    if (fait !== VERSION) {
+      try {
+        spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(ROOT, 'outils', 'raccourcis.ps1')],
+          { windowsHide: true, stdio: 'ignore' }).on('close', (code) => { if (code === 0) fs.writeFileSync(marque, VERSION); });
+      } catch {}
+    }
+  }
+  // Ancien lanceur (JARVIS.bat avec JARVIS_OUVRIR) : ouvre Jarvis dans sa propre fenêtre Edge
   if (IS_WIN && process.env.JARVIS_OUVRIR) {
     try {
       spawn('cmd', ['/c', `start "" msedge --app=http://localhost:${PORT} --start-maximized`],

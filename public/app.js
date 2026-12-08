@@ -1035,6 +1035,7 @@ function arreterLecteur() {
   $('lecteurCorps').innerHTML = '<div id="lecteurVideo"></div>';
 }
 function ajusterVolumeLecteur() {
+  if (window.jarvisRetire) return;
   if (!lecteur.yt || !lecteur.pret || !lecteur.yt.setVolume) return;
   const occupe = etat === 'ecoute' || etat === 'reflexion' || etat === 'parle' || !!sourceCourante || lectureEnCours;
   const v = occupe ? Math.min(12, lecteur.volume) : lecteur.volume;
@@ -1132,6 +1133,7 @@ function sonnerMinuteur(m) {
   setTimeout(() => enleverMinuteur(m.id), 60000); // la pastille orange reste une minute
 }
 setInterval(() => {
+  if (window.jarvisRetire) return;
   const maintenant = Date.now();
   for (const m of minuteurs) if (!m.sonne && m.fin <= maintenant) sonnerMinuteur(m);
   for (const el of $('minuteurs').querySelectorAll('.minuteur')) {
@@ -1602,4 +1604,32 @@ function boucle(tms) {
       }
     } catch {}
   }, 3000);
+})();
+
+// ---------------------------------------------------------------
+// Une seule fenêtre Jarvis à la fois : si on l'ouvre encore, l'ancienne
+// se retire (sinon deux micros écouteraient et répondraient en double).
+// ---------------------------------------------------------------
+(function uneSeuleFenetre() {
+  if (!('BroadcastChannel' in window)) return;
+  const canal = new BroadcastChannel('jarvis-fenetre');
+  const moi = String(Date.now()) + Math.random();
+  canal.onmessage = (e) => {
+    if (!e.data || e.data.nouvelle === moi) return;
+    journal('fenetre.remplacee', {});
+    try { annulerQuestion(); } catch {}
+    try { arreterReco(); recoDoitTourner = false; } catch {}
+    try { if (micVad) micVad.pause(); } catch {}
+    try { if (fluxMicro) fluxMicro.getTracks().forEach((t) => t.stop()); } catch {}
+    try { arreterLecteur(); } catch {}
+    etat = 'off';
+    window.jarvisRetire = true; // plus de minuteurs, de musique ni de son dans cette fenêtre
+    const voile = document.createElement('div');
+    voile.style.cssText = 'position:fixed;inset:0;z-index:99;display:flex;align-items:center;justify-content:center;' +
+      'font:22px -apple-system,Segoe UI,sans-serif;color:#c9d3ff;background:#030716;text-align:center;padding:40px';
+    voile.innerHTML = 'Jarvis est ouvert dans une autre fenêtre.<br>Tu peux fermer celle-ci.';
+    document.body.appendChild(voile);
+    try { window.close(); } catch {}
+  };
+  canal.postMessage({ nouvelle: moi });
 })();

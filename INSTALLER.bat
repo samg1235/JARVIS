@@ -85,13 +85,14 @@ echo [6/7] Test de ChatGPT (30 a 60 secondes)
 node outils\test-codex.js
 
 rem --- 7. Raccourci
-echo [7/7] Icone JARVIS sur le Bureau
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\JARVIS.lnk'); $s.TargetPath='%CD%\JARVIS.bat'; $s.WorkingDirectory='%CD%'; $s.WindowStyle=7; $s.IconLocation='%CD%\public\jarvis.ico'; $s.Save()"
+echo [7/7] Icones JARVIS (Bureau, menu Demarrer, demarrage de l'ordi)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%CD%\outils\raccourcis.ps1"
 
 echo.
 echo   ===================================
 echo     JARVIS est installe.
-echo     Double-clique l'icone JARVIS sur le Bureau.
+echo     Pour l'avoir dans la barre en bas : menu Demarrer,
+echo     clic droit sur JARVIS, Epingler a la barre des taches.
 echo   ===================================
 echo.
 pause

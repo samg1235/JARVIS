@@ -1,5 +1,5 @@
 # Met Jarvis a jour depuis GitHub. Garde les reglages, la memoire et les conversations.
-param([switch]$Auto)
+param([switch]$Auto, [switch]$Verifier)
 $racine = Split-Path -Parent $PSScriptRoot
 $fichierUrl = Join-Path $racine 'mise-a-jour.txt'
 $url = $null
@@ -17,6 +17,7 @@ try {
   $fv = Join-Path $racine 'VERSION.txt'
   $locale = if (Test-Path $fv) { (Get-Content $fv -Raw).Trim() } else { '' }
   if ($distante -eq $locale) { if (-not $Auto) { Write-Host "Jarvis est deja a jour ($locale)." }; exit 0 }
+  if ($Verifier) { exit 10 }   # une nouvelle version existe (sans la telecharger)
   Write-Host "Nouvelle version de Jarvis ($distante). Installation..."
   New-Item -ItemType Directory $tmp | Out-Null
   $zip = Join-Path $tmp 'jarvis.zip'
