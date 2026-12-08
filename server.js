@@ -49,7 +49,8 @@ const DEFAULT_CONFIG = {
   reconnaissance: 'auto',   // auto (Whisper si installé) | navigateur
   sttModele: 'large-v3-turbo', // modèle Whisper (plus petit = plus rapide : small, medium)
   langueEcoute: 'auto',     // auto : chaque phrase en français ou en anglais | fr : toujours français
-  silenceFinMs: 700,        // silence qui marque la fin d'une phrase
+  silenceFinMs: 700,
+  pauseSec: 3,              // silence après son dernier mot avant que Jarvis réponde (il peut réfléchir en parlant)        // silence qui marque la fin d'une phrase
   // Mots que Whisper doit s'attendre à entendre (franglais, outils, noms…)
   vocabulaire: 'transcribe, transcription, tester, checker, le mode, live, whatever, setup, download, print, imprimante 3D, Codex, ChatGPT, Claude, frein, vis, perceuse, scie, pouces, pieds, millimètres',
   voixBob: 'edge:fr-CA-AntoineNeural', // « edge:<voix> », « piper:<voix>:<locuteur> » ou « navigateur »
@@ -921,6 +922,8 @@ async function traiterDemande(texte, demande, emettre) {
 // =====================================================================
 // Voix (Piper hors ligne, ou voix québécoises Microsoft via edge-tts)
 // =====================================================================
+// Python en UTF-8 partout (sinon Windows abîme les accents envoyés à la voix)
+const ENV_PYTHON = { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' };
 const VENV_PY = IS_WIN
   ? path.join(ROOT, '.venv', 'Scripts', 'python.exe')
   : path.join(ROOT, '.venv', 'bin', 'python');
@@ -933,13 +936,14 @@ const ttsAttente = new Map();
 const cacheAudio = new Map();   // phrase déjà dite → audio (instantané la 2e fois)
 const enCours = new Map();      // phrase en préparation → promesse
 
+let derniereErreurVoix = ''; // affichée dans la page pour comprendre une voix qui ne marche pas
 function demarrerTTS() {
   if (!fs.existsSync(VENV_PY)) {
     console.log(IS_WIN ? '  Voix installée absente : Jarvis utilise la voix d\'Edge (relance INSTALLER.bat pour l\'installer).'
       : '  Voix locale absente (lance install-voix). Jarvis utilisera la voix du navigateur.');
     return;
   }
-  tts = spawn(VENV_PY, [path.join(ROOT, 'tts_bob.py'), DOSSIER_VOIX], { cwd: ROOT, windowsHide: true });
+  tts = spawn(VENV_PY, [path.join(ROOT, 'tts_bob.py'), DOSSIER_VOIX], { cwd: ROOT, windowsHide: true, env: ENV_PYTHON });
   tts.stdout.on('data', (d) => {
     ttsTampon += d;
     let i;
@@ -956,9 +960,9 @@ function demarrerTTS() {
   });
   tts.stderr.on('data', (d) => {
     const t = String(d).trim();
-    if (t && !/DeprecationWarning|warnings\.warn/.test(t)) console.log('[voix]', t.slice(-300));
+    if (t && !/DeprecationWarning|warnings\.warn/.test(t)) { console.log('[voix]', t.slice(-300)); derniereErreurVoix = t.split('\n').pop().slice(0, 300); }
   });
-  tts.on('error', () => { ttsPret = false; tts = null; });
+  tts.on('error', (e) => { ttsPret = false; tts = null; derniereErreurVoix = 'le programme de la voix ne démarre pas : ' + e.message; });
   tts.on('close', () => {
     ttsPret = false; tts = null;
     for (const cb of ttsAttente.values()) cb({ ok: false, erreur: 'arrêt' });
@@ -968,15 +972,15 @@ function demarrerTTS() {
 
 function synthetiserBrut(texte, voixBob, vitesse) {
   return new Promise((resolve) => {
-    if (!tts || !ttsPret) return resolve(null);
+    if (!tts || !ttsPret) { if (!derniereErreurVoix) derniereErreurVoix = 'la voix n\'est pas encore démarrée'; return resolve(null); }
     const [moteur, voix, locuteur] = String(voixBob).split(':');
     const id = ++ttsCompteur;
     const ext = moteur === 'edge' ? 'mp3' : 'wav';
     const sortie = path.join(DOSSIER_AUDIO, `bob-${id}.${ext}`);
-    const minuterie = setTimeout(() => { ttsAttente.delete(id); resolve(null); }, 30000);
+    const minuterie = setTimeout(() => { ttsAttente.delete(id); derniereErreurVoix = 'pas de réponse de la voix après 30 secondes (Internet ? antivirus ?)'; resolve(null); }, 30000);
     ttsAttente.set(id, (msg) => {
       clearTimeout(minuterie);
-      if (!msg.ok) { console.log('[voix] erreur :', msg.erreur); return resolve(null); }
+      if (!msg.ok) { console.log('[voix] erreur :', msg.erreur); derniereErreurVoix = String(msg.erreur || 'inconnue').slice(0, 300); return resolve(null); }
       try {
         const audio = fs.readFileSync(sortie);
         fs.unlink(sortie, () => {});
@@ -1032,7 +1036,7 @@ function demarrerSTT() {
   if (cfg.reconnaissance === 'navigateur' || !fs.existsSync(VENV_PY)) return;
   if (!fs.existsSync(path.join(ROOT, 'stt_bob.py'))) return;
   sttPret = false;
-  const p = spawn(VENV_PY, [path.join(ROOT, 'stt_bob.py'), cfg.sttModele || 'large-v3-turbo', inviteWhisper(cfg), cfg.langueEcoute || 'auto'], { cwd: ROOT, windowsHide: true });
+  const p = spawn(VENV_PY, [path.join(ROOT, 'stt_bob.py'), cfg.sttModele || 'large-v3-turbo', inviteWhisper(cfg), cfg.langueEcoute || 'auto'], { cwd: ROOT, windowsHide: true, env: ENV_PYTHON });
   stt = p;
   p.stdout.on('data', (d) => {
     sttTampon += d;
@@ -1212,7 +1216,7 @@ const serveur = http.createServer(async (req, res) => {
 
     if (p === '/api/etat') {
       if (codexDispo === null || claudeDispo === null) await verifierOutils();
-      return envoyerJSON(res, 200, { codex: codexDispo, claude: claudeDispo, voixLocale: ttsPret, rapide: rapide.pret, whisper: sttPret, whisperInfo: sttInfo });
+      return envoyerJSON(res, 200, { codex: codexDispo, claude: claudeDispo, voixLocale: ttsPret, voixErreur: derniereErreurVoix, rapide: rapide.pret, whisper: sttPret, whisperInfo: sttInfo });
     }
 
     // Question : la réponse arrive en morceaux (une ligne JSON par événement)
@@ -1287,7 +1291,7 @@ const serveur = http.createServer(async (req, res) => {
       const { texte, voixBob, vitesse } = await lireCorps(req);
       const cfg = lireConfig();
       const son = await synthetiser(String(texte || '').slice(0, 2000), voixBob || cfg.voixBob, Number(vitesse) || Number(cfg.vitesseVoix) || 1);
-      if (!son) return envoyerJSON(res, 503, { ok: false });
+      if (!son) return envoyerJSON(res, 503, { ok: false, erreur: derniereErreurVoix || 'inconnue' });
       res.writeHead(200, { 'Content-Type': son.type, 'Cache-Control': 'no-store' });
       return res.end(son.audio);
     }

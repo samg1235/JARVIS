@@ -14,7 +14,7 @@ $depot = $m.Groups[2].Value -replace '\.git$', ''
 $tmp = Join-Path $env:TEMP ('jarvis-maj-' + [guid]::NewGuid())
 try {
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-  $distante = (Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/$proprio/$depot/main/VERSION.txt" -TimeoutSec 8).Content.Trim()
+  $distante = (Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/$proprio/$depot/main/VERSION.txt?t=$(Get-Random)" -TimeoutSec 8 -Headers @{ 'Cache-Control' = 'no-cache' }).Content.Trim()
   $fv = Join-Path $racine 'VERSION.txt'
   $locale = if (Test-Path $fv) { (Get-Content $fv -Raw).Trim() } else { '' }
   if ($distante -eq $locale -and -not $Forcer) { if (-not $Auto) { Write-Host "Jarvis est deja a jour ($locale)." }; exit 0 }

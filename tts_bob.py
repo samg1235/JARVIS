@@ -5,6 +5,13 @@
 # est prête pendant que la première joue.
 import json
 import sys
+
+# Windows lit l'entrée avec un vieil alphabet (cp1252) : « ça » devenait « Ã§a ». On force l'UTF-8.
+for _flux in (sys.stdin, sys.stdout, sys.stderr):
+    try:
+        _flux.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
 import threading
 import wave
 from concurrent.futures import ThreadPoolExecutor

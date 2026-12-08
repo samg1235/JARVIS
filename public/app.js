@@ -410,12 +410,18 @@ function creerReco() {
     recoActive = false;
     if (recoDoitTourner) setTimeout(demarrerReco, 150);
   };
+  let erreursReseau = [];
   reco.onerror = (e) => {
     if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
       recoDoitTourner = false;
       avertir('Le micro est bloqué. Autorise le micro pour ce site dans Chrome (icône à gauche de l\'adresse).');
     } else if (e.error === 'network') {
-      avertir('La reconnaissance vocale a besoin d\'Internet.');
+      // Edge a parfois un petit raté réseau passager : on avertit seulement si ça se répète
+      const t = performance.now();
+      erreursReseau = erreursReseau.filter((x) => t - x < 30000);
+      erreursReseau.push(t);
+      journal('reco.reseau', { nb: erreursReseau.length });
+      if (erreursReseau.length >= 3) avertir('La reconnaissance vocale a besoin d\'Internet.');
     } else if (e.error === 'audio-capture') {
       avertir('Aucun micro trouvé.');
     }
@@ -443,6 +449,10 @@ function creerReco() {
       } else interim += t + ' ';
     }
     if (!final.trim() && !interim.trim()) return;
+    const entendu = (final + ' ' + interim).trim();
+    if ((etat === 'ecoute' || etat === 'reflexion') && !(performance.now() - finParoleT < 3000 && estEcho(entendu))) {
+      silenceJusqua = performance.now() + pauseMs();
+    }
     traiterParole(final.trim(), interim.trim());
   };
 }
@@ -560,7 +570,7 @@ function traiterParole(final, interim) {
           speculation = { texte, base };
           journal('anticipation', { envoyee: texte });
           poserQuestion(texte, { anticipee: true });
-        }, 650);
+        }, Math.max(650, pauseMs() - 1500));
       }
     }
     if (final) {
@@ -574,6 +584,9 @@ function traiterParole(final, interim) {
   }
 }
 let tamponBase = ''; // début de phrase gardé quand il coupe Jarvis pendant la réflexion
+// Pause : Jarvis attend ce silence après le dernier mot avant de parler (on peut réfléchir en parlant)
+let silenceJusqua = 0;
+const pauseMs = () => Math.max(0.5, Math.min(8, Number(cfg && cfg.pauseSec) || 3)) * 1000;
 let speculation = null;          // question envoyée avant la fin de sa phrase : { texte, base }
 let minuterieAnticipation = null;
 
@@ -812,13 +825,23 @@ function commencerParole(reglages = null) {
   reglagesParole = reglages;
 }
 
+let erreurVoix = '';          // pourquoi la voix d'Antoine n'a pas marché (affiché une fois)
+let erreurVoixMontree = false;
 function sonDe(texte, r) {
   if (!voixLocaleDispo || !audioCtx || r.voixBob === 'navigateur') return Promise.resolve(null);
   const demander = (voixBob) => fetch('/api/voix', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ texte, voixBob, vitesse: r.vitesseVoix })
   })
-    .then((x) => (x.ok ? x.arrayBuffer() : null))
+    .then(async (x) => {
+      if (x.ok) { erreurVoix = ''; return x.arrayBuffer(); }
+      try { erreurVoix = (await x.json()).erreur || 'inconnue'; } catch { erreurVoix = 'inconnue'; }
+      if (String(voixBob).startsWith('edge:')) {
+        journal('voix.erreur', { erreur: erreurVoix });
+        if (!erreurVoixMontree) { erreurVoixMontree = true; avertir(`La voix d'Antoine ne marche pas : ${erreurVoix}`); }
+      }
+      return null;
+    })
     .then((b) => (b ? audioCtx.decodeAudioData(b) : null))
     .catch(() => null);
   return demander(r.voixBob).then((son) => {
@@ -846,6 +869,10 @@ async function lireFile() {
     const item = fileParole.shift();
     const tampon = await item.son;
     if (monJeton !== jetonParole) return;
+    while (etat === 'reflexion' && performance.now() < silenceJusqua) {
+      await new Promise((ok) => setTimeout(ok, 100));
+      if (monJeton !== jetonParole) return;
+    }
     if (etat === 'reflexion' && item.genre === 'reponse') changerEtat('parle');
     if (tampon) {
       preparerSortie();
@@ -1404,7 +1431,7 @@ function remplirVoix() {
 $('btnReglages').onclick = () => {
   const f = $('formReglages');
   remplirVoix();
-  for (const k of ['nom', 'ville', 'phraseReveil', 'phraseFin', 'voixBob', 'cerveau', 'modeleClaude', 'modeVitesse', 'reconnaissance', 'sttModele', 'silenceFinMs', 'vocabulaire', 'langueEcoute', 'vitesseVoix', 'fermetureAutoSec', 'reflexion', 'modele']) {
+  for (const k of ['nom', 'ville', 'pauseSec', 'phraseReveil', 'phraseFin', 'voixBob', 'cerveau', 'modeleClaude', 'modeVitesse', 'reconnaissance', 'sttModele', 'silenceFinMs', 'vocabulaire', 'langueEcoute', 'vitesseVoix', 'fermetureAutoSec', 'reflexion', 'modele']) {
     f.elements[k].value = cfg[k];
   }
   f.elements.voix.value = cfg.voix || '';
@@ -1422,7 +1449,13 @@ $('btnTesterVoix').onclick = async () => {
   choisirVoix();
   const reglages = { voixBob: f.elements.voixBob.value, vitesseVoix: Number(f.elements.vitesseVoix.value) || 1 };
   preparerSortie();
+  erreurVoix = '';
   await parler('37 fois 22, ça donne 814. Une planche de 8 pieds, c\'est 2 mètres 44.', { reglages });
+  // Diagnostic : quelle voix a vraiment parlé
+  const fr = listerVoix().filter((v) => /^fr/i.test(v.lang)).map((v) => v.name.replace(/^Microsoft /, '')).slice(0, 6).join(', ');
+  $('diagVoix').textContent = !voixLocaleDispo ? `Voix d'Antoine : pas encore prête. Voix utilisée : ${voixChoisie ? voixChoisie.name : 'défaut du navigateur'}.`
+    : erreurVoix ? `Voix d'Antoine : ÉCHEC (${erreurVoix}). Voix utilisée à la place : ${voixChoisie ? voixChoisie.name : 'défaut du navigateur'}. Voix d'Edge : ${fr || 'aucune en français'}.`
+    : 'Voix d\'Antoine : OK.';
   cfg.voix = ancienne;
   choisirVoix();
 };
@@ -1432,6 +1465,7 @@ $('formReglages').onsubmit = async (e) => {
   const corps = {
     nom: f.elements.nom.value.trim(),
     ville: f.elements.ville.value.trim(),
+    pauseSec: Number(f.elements.pauseSec.value) || 3,
     phraseReveil: f.elements.phraseReveil.value.trim(),
     phraseFin: f.elements.phraseFin.value.trim(),
     voix: f.elements.voix.value,
@@ -1591,7 +1625,21 @@ function boucle(tms) {
     const e = await (await fetch('/api/etat')).json();
     voixLocaleDispo = !!e.voixLocale;
     whisperDispo = !!e.whisper;
-    if (!e.voixLocale) setTimeout(() => avertir('Voix locale pas installée : double-clic sur install-voix pour une meilleure voix.'), 9000);
+    // La belle voix démarre quelques secondes après le moteur : on revérifie jusqu'à ce qu'elle soit prête
+    if (!e.voixLocale) {
+      let essais = 0;
+      const verifierVoix = setInterval(async () => {
+        essais++;
+        try {
+          const x = await (await fetch('/api/etat')).json();
+          if (x.voixLocale) { voixLocaleDispo = true; clearInterval(verifierVoix); journal('voix.prete', { apres: essais * 2 }); return; }
+        } catch {}
+        if (essais >= 30) {
+          clearInterval(verifierVoix);
+          avertir('La voix québécoise n\'est pas installée : relance INSTALLER.bat dans le dossier JARVIS.');
+        }
+      }, 2000);
+    }
     if (!e.codex && !e.claude) avertir('Ni Codex (ChatGPT) ni Claude Code ne sont installés. Voir LISEZMOI.');
   } catch {}
   if (!Reco && !whisperDispo) avertir('Ouvre Jarvis dans Google Chrome (ou Edge) pour la reconnaissance vocale.');

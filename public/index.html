@@ -143,6 +143,10 @@
         </label>
       </div>
 
+      <label>Pause avant qu'il réponde (secondes de silence)
+        <input name="pauseSec" type="number" step="0.5" min="0.5" max="8">
+      </label>
+
       <div class="deux">
         <label>Qui répond ?
           <select name="cerveau">
@@ -234,6 +238,7 @@
 
       <div class="boutons">
         <button type="button" class="secondaire" id="btnTesterVoix">Tester la voix</button>
+        <div id="diagVoix" style="font-size:13px;color:var(--texte-doux);margin-top:8px;flex-basis:100%"></div>
         <span class="espace"></span>
         <button type="button" class="secondaire" id="btnAnnuler">Annuler</button>
         <button type="submit" class="primaire">Enregistrer</button>
