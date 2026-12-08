@@ -888,7 +888,8 @@ const enCours = new Map();      // phrase en préparation → promesse
 
 function demarrerTTS() {
   if (!fs.existsSync(VENV_PY)) {
-    console.log('  Voix locale absente (lance install-voix). Jarvis utilisera la voix du navigateur.');
+    console.log(IS_WIN ? '  Voix installée absente : Jarvis utilise la voix d\'Edge (relance INSTALLER.bat pour l\'installer).'
+      : '  Voix locale absente (lance install-voix). Jarvis utilisera la voix du navigateur.');
     return;
   }
   tts = spawn(VENV_PY, [path.join(ROOT, 'tts_bob.py'), DOSSIER_VOIX], { cwd: ROOT, windowsHide: true });

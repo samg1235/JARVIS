@@ -967,6 +967,9 @@ function choisirVoix() {
   const voix = listerVoix();
   voixChoisie =
     voix.find((v) => v.name === cfg.voix) ||
+    // Edge a les mêmes voix québécoises en ligne : on prend celle choisie dans les réglages (ex. Antoine)
+    voix.find((v) => v.lang === 'fr-CA' && /online|natural/i.test(v.name) &&
+      v.name.toLowerCase().includes(String(cfg.voixBob || '').replace(/^edge:fr-CA-|Neural$/g, '').toLowerCase() || '§')) ||
     voix.find((v) => v.lang === 'fr-CA' && /natural|neural|premium|enhanced|amélioré/i.test(v.name)) ||
     voix.find((v) => v.lang === 'fr-CA') ||
     voix.find((v) => v.lang && v.lang.startsWith('fr')) ||

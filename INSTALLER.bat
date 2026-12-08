@@ -43,24 +43,28 @@ if errorlevel 1 (
 rem --- 3. Python (pour la voix quebecoise)
 echo [3/7] Python
 if exist ".venv\Scripts\python.exe" goto venv_ok
-set "PY="
-for /f "delims=" %%i in ('py -3 -c "import sys;print(sys.executable)" 2^>nul') do set "PY=%%i"
+call :trouver_python
 if defined PY goto py_ok
-if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
-if defined PY goto py_ok
+echo   Installation de Python...
 winget install -e --id Python.Python.3.12 --scope user --accept-package-agreements --accept-source-agreements --silent
-if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
+call :trouver_python
 if defined PY goto py_ok
-echo   Python ne s'est pas installe. Jarvis va utiliser la voix de Windows (moins belle).
+echo   Python introuvable : Jarvis va utiliser la voix d'Edge (c'est correct aussi).
 goto voix_fin
 :py_ok
+echo   Python : %PY%
 "%PY%" -m venv .venv
+if not exist ".venv\Scripts\python.exe" (
+  echo   Impossible de preparer Python : Jarvis va utiliser la voix d'Edge.
+  goto voix_fin
+)
 :venv_ok
 
 rem --- 4. Voix
 echo [4/7] Voix quebecoise
 ".venv\Scripts\python.exe" -m pip install --upgrade pip -q --disable-pip-version-check
 ".venv\Scripts\python.exe" -m pip install edge-tts -q --disable-pip-version-check
+if errorlevel 1 echo   La voix n'a pas pu s'installer : Jarvis va utiliser la voix d'Edge.
 :voix_fin
 
 rem --- 5. ChatGPT (Codex)
@@ -97,3 +101,15 @@ echo   ===================================
 echo.
 pause
 start "" "%CD%\JARVIS.bat"
+exit /b 0
+
+:trouver_python
+set "PY="
+for /f "delims=" %%i in ('py -3 -c "import sys;print(sys.executable)" 2^>nul') do set "PY=%%i"
+if defined PY exit /b 0
+for /d %%d in ("%LOCALAPPDATA%\Programs\Python\Python3*") do if exist "%%d\python.exe" set "PY=%%d\python.exe"
+if defined PY exit /b 0
+for /d %%d in ("%ProgramFiles%\Python3*") do if exist "%%d\python.exe" set "PY=%%d\python.exe"
+if defined PY exit /b 0
+for /f "delims=" %%i in ('where python 2^>nul ^| findstr /v /i "WindowsApps"') do if not defined PY set "PY=%%i"
+exit /b 0
