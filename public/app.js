@@ -124,6 +124,13 @@ function trouverPhrase(texte, phrase, seuil = 0.72) {
   const dernierOriginal = mots[meilleur.fin - 1].idx;
   return originaux.slice(dernierOriginal + 1).join(' ').replace(/^[,.!?;:\s]+/, '').trim();
 }
+// « Hey Jarvis », « Hé Jarvis », ou juste « Jarvis » (tolère « jarvisse », « djarvis »…). null si absent, sinon la suite.
+function trouverReveil(texte) {
+  const r = trouverPhrase(texte, cfg.phraseReveil);
+  if (r !== null) return r;
+  return trouverPhrase(texte, 'jarvis', 0.78);
+}
+let reveilT = -1e9; // moment du dernier réveil (les mots « Hey Jarvis » qui arrivent ensuite sont enlevés de la question)
 // Ce qu'on entend ressemble à ce que Jarvis dit en ce moment → c'est l'écho de sa voix
 function estEcho(texte) {
   const mots = normaliser(texte).split(' ').filter(Boolean);
@@ -467,8 +474,9 @@ function arreterReco() {
 }
 // Le micro écoute tout le temps une fois Jarvis activé (même quand il réfléchit ou parle)
 function ecouteSelonEtat() {
-  // En veille avec « Hey Jarvis », c'est le détecteur sur l'ordi qui écoute (rien ne part sur Internet)
-  if (etat === 'off' || etat === 'muet' || modeWhisper || (etat === 'veille' && (!cfg.reveilVocal || reveil.actif))) arreterReco();
+  // En veille avec « Hey Jarvis » : le détecteur sur l'ordi ET la reconnaissance du navigateur écoutent ensemble ;
+  // le premier des deux qui entend « Jarvis » réveille (beaucoup plus fiable qu'un seul)
+  if (etat === 'off' || etat === 'muet' || modeWhisper || (etat === 'veille' && !cfg.reveilVocal)) arreterReco();
   else { recoDoitTourner = true; demarrerReco(); }
   majReveil();
 }
@@ -522,10 +530,15 @@ async function traiterFileReveil() {
   try {
     while (reveil.file.length) {
       const score = await reveil.detecteur.bloc(reveil.file.shift());
-      if (score >= 0.5 && performance.now() - reveil.dernier > 2500 && etat === 'veille') {
+      const musique = musiqueActive();
+      // Musique : un « Hey Jar… » probable baisse le son 3 s, pour que la suite s'entende mieux
+      if (musique && score >= 0.12) reveil.baisseJusqua = performance.now() + 3000;
+      if (score >= 0.2 && score < (musique ? 0.3 : 0.4)) reveil.presque = Math.max(reveil.presque || 0, score);
+      else if (reveil.presque && score < 0.05) { journal('reveil.presque', { score: +reveil.presque.toFixed(3), musique }); reveil.presque = 0; }
+      if (score >= (musique ? 0.3 : 0.4) && performance.now() - reveil.dernier > 2500 && etat === 'veille') {
         reveil.dernier = performance.now();
         reveil.file = [];
-        journal('reveil', { score: +score.toFixed(3) });
+        journal('reveil', { par: 'detecteur', score: +score.toFixed(3) });
         ouvrirConversation();
       }
     }
@@ -551,14 +564,16 @@ function traiterParole(final, interim) {
   // --- Jarvis attend qu'on l'appelle ---
   if (etat === 'veille' && !cfg.reveilVocal) return; // pas de mot de réveil : on attend le bouton
   if (etat === 'veille') {
-    if (!reveilVisuel && interim && trouverPhrase(interim, cfg.phraseReveil) !== null) {
-      reveilVisuel = true;
-      orbe.flash = 1;
+    if (interim && !final && trouverReveil(interim) !== null) {
+      journal('reveil', { par: 'navigateur', texte: interim });
+      ouvrirConversation(); // tout de suite : la suite de sa phrase devient la question
+      return;
     }
     if (!final) return;
-    const reste = trouverPhrase(final, cfg.phraseReveil);
+    const reste = trouverReveil(final);
     reveilVisuel = false;
     if (reste === null) return;
+    journal('reveil', { par: 'navigateur', texte: final });
     ouvrirConversation();
     if (nbMots(reste) >= 2) {
       tamponFinal = reste;
@@ -568,6 +583,10 @@ function traiterParole(final, interim) {
     return;
   }
 
+  if (etat === 'ecoute' && performance.now() - reveilT < 8000) {
+    if (final) { const r = trouverReveil(final); if (r !== null) final = r; }
+    if (interim) { const r = trouverReveil(interim); if (r !== null) interim = r; }
+  }
   const t = final || interim;
   if (!t) return;
 
@@ -701,6 +720,7 @@ let questionCourante = '';
 let controleur = null;       // pour annuler la demande en cours
 
 function ouvrirConversation() {
+  reveilT = performance.now();
   carillon(true);
   orbe.flash = 1;
   $('ligneLui').classList.remove('visible');
@@ -744,7 +764,35 @@ const MESSAGES_ERREUR = {
   reseau: 'J\'ai pas d\'Internet en ce moment.',
 };
 
+// Pendant la musique : « arrête la musique », « pause », « plus fort »… se font tout de suite, sans ChatGPT
+function musiqueActive() { return !!(lecteur.yt && !$('lecteur').hidden); }
+function commandeMusiqueLocale(texte) {
+  if (!musiqueActive()) return null;
+  const t = normaliser(texte).replace(/\b(hey|he|eh|ok|jarvis|s il te plait|stp)\b/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!t || nbMots(t) > 7 || /\b(et|pis|puis|apres|ensuite)\b/.test(t)) return null; // une 2e demande : ChatGPT s'en occupe
+  if (/\b(arrete|arretes|stop|stoppe|ferme|fermes|coupe|coupes|eteins|enleve|ote)\b/.test(t) && !/\b(pas|minuteur|timer|rappel|alarme)\b/.test(t)) return 'arreter';
+  if (/\b(pause|attends)\b/.test(t)) return 'pause';
+  if (/\b(reprends|continue|remets|repars|play)\b/.test(t)) return 'reprendre';
+  if (/\b(plus fort|monte|augmente)\b/.test(t)) return 'plus fort';
+  if (/\b(moins fort|baisse|diminue)\b/.test(t)) return 'moins fort';
+  if (/\b(suivante|prochaine|change|skip|next)\b/.test(t)) return 'suivante';
+  return null;
+}
+function faireCommandeMusique(c, texte) {
+  journal('musique.locale', { commande: c, texte });
+  afficherLui(texte);
+  if (c === 'arreter') arreterLecteur();
+  else if (c === 'suivante') { lecteur.i++; chargerVideo(); }
+  else commandeLecteur(c);
+  carillon(false);
+  clearTimeout(minuterieFermeture);
+  // Jarvis retourne attendre « Hey Jarvis » (la musique, elle, continue sauf si on l'a arrêtée)
+  changerEtat('veille');
+}
+
 async function poserQuestion(texte, { anticipee = false } = {}) {
+  const cm = !anticipee && commandeMusiqueLocale(texte);
+  if (cm) { annulerQuestion(); return faireCommandeMusique(cm, texte); }
   if (!anticipee) speculation = null;
   clearTimeout(minuterieAnticipation);
   annulerQuestion();
@@ -1152,7 +1200,8 @@ function arreterLecteur() {
 function ajusterVolumeLecteur() {
   if (window.jarvisRetire) return;
   if (!lecteur.yt || !lecteur.pret || !lecteur.yt.setVolume) return;
-  const occupe = etat === 'ecoute' || etat === 'reflexion' || etat === 'parle' || !!sourceCourante || lectureEnCours;
+  const occupe = etat === 'ecoute' || etat === 'reflexion' || etat === 'parle' || !!sourceCourante || lectureEnCours
+    || performance.now() < (reveil.baisseJusqua || 0);
   const v = occupe ? Math.min(12, lecteur.volume) : lecteur.volume;
   if (v !== lecteur.applique) { lecteur.applique = v; try { lecteur.yt.setVolume(v); } catch {} }
 }
@@ -1284,6 +1333,7 @@ function executerAction(ev) {
 // ---------------------------------------------------------------
 let ecranVisible = false;
 let versionEcran = 0;
+let ecranInitialise = false;
 let fichierAffiche = '';
 let listeCanvas = [];
 
@@ -1318,6 +1368,11 @@ function dessinerOnglets() {
 function majEcran(a) {
   if (!a) return;
   listeCanvas = a.liste || [];
+  // Au démarrage, un canvas d'une session précédente ne se rouvre pas tout seul (il reste dans les onglets / le bouton)
+  if (!ecranInitialise) {
+    ecranInitialise = true;
+    if (a.fichier && Date.now() - a.version > 120000) { versionEcran = a.version; return; }
+  }
   if (a.fichier && a.version !== versionEcran) {
     versionEcran = a.version;
     afficherDansCanvas(a.fichier, a.version);
