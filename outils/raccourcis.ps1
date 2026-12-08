@@ -1,3 +1,4 @@
+$ProgressPreference = 'SilentlyContinue'   # la barre de progression rend les telechargements tres lents
 # Cree les icones JARVIS : Bureau, menu Demarrer, et demarrage automatique (moteur cache).
 $racine = Split-Path -Parent $PSScriptRoot
 $ws = New-Object -ComObject WScript.Shell

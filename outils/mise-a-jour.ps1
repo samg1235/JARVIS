@@ -1,5 +1,6 @@
 # Met Jarvis a jour depuis GitHub. Garde les reglages, la memoire et les conversations.
 param([switch]$Auto, [switch]$Verifier)
+$ProgressPreference = 'SilentlyContinue'   # la barre de progression rend les telechargements tres lents
 $racine = Split-Path -Parent $PSScriptRoot
 $fichierUrl = Join-Path $racine 'mise-a-jour.txt'
 $url = $null

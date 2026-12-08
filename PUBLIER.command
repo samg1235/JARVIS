@@ -38,6 +38,14 @@ fi
 # 3. Nouvelle version
 date '+%Y-%m-%d %H:%M:%S' > VERSION.txt
 git add -A
+# Garde-fou : jamais de réglages, de mémoire ni de conversations sur GitHub
+PRIVES='(^|/)(config\.json|MEMOIRE\.md)$|bob/(conversations|documents|ecran|\.bob)/|(^|/)\.venv/|(^|/)voix/'
+if git ls-files | grep -Eiq "$PRIVES"; then
+  echo "  ⚠ Des fichiers privés allaient être publiés. Publication annulée :"
+  git ls-files | grep -Ei "$PRIVES" | sed 's/^/     /'
+  git reset -q
+  read -r -p "  Entrée pour fermer"; exit 1
+fi
 git commit -q -m "Jarvis $(cat VERSION.txt)" || true
 if ! git push -q origin main 2>/dev/null; then
   # le dépôt GitHub a déjà quelque chose (ex. un README créé sur le site) : on combine

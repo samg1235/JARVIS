@@ -2,6 +2,10 @@
 #   -Fond    : demarre seulement le moteur (au demarrage de l'ordi), sans ouvrir la fenetre
 #   -SansMaj : ne verifie pas les mises a jour (deja fait)
 param([switch]$Fond, [switch]$SansMaj)
+$ProgressPreference = 'SilentlyContinue'   # la barre de progression rend les telechargements tres lents
+# Un seul lancement a la fois (s'il double-clique plusieurs fois)
+$verrou = New-Object System.Threading.Mutex($false, 'Local\JarvisOuvrir')
+if (-not $verrou.WaitOne(0)) { exit 0 }
 $racine = Split-Path -Parent $PSScriptRoot
 $adresse = 'http://localhost:4321'
 $env:Path = "$env:ProgramFiles\nodejs;$env:APPDATA\npm;$env:Path"
@@ -33,7 +37,9 @@ if (-not $SansMaj) {
   & "$PSScriptRoot\mise-a-jour.ps1" -Auto -Verifier
   if ($LASTEXITCODE -eq 10) {
     if ($marche) { Arreter; $marche = $false }
-    & "$PSScriptRoot\mise-a-jour.ps1" -Auto
+    # Fenetre visible pendant la mise a jour, pour qu'on voie que ca travaille
+    Start-Process powershell -Wait -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+      "`$ProgressPreference='SilentlyContinue'; `$host.UI.RawUI.WindowTitle='JARVIS'; Write-Host ''; Write-Host '  Jarvis se met a jour, une petite minute...'; & '$PSScriptRoot\mise-a-jour.ps1' -Auto")
   }
 }
 
