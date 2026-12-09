@@ -39,7 +39,7 @@ fi
 date '+%Y-%m-%d %H:%M:%S' > VERSION.txt
 git add -A
 # Garde-fou : jamais de réglages, de mémoire ni de conversations sur GitHub
-PRIVES='(^|/)(config\.json|MEMOIRE\.md)$|bob/(conversations|souvenirs|documents|ecran|\.bob)/|(^|/)\.venv/|(^|/)voix/'
+PRIVES='(^|/)(config\.json|MEMOIRE\.md)$|bob/calendrier|bob/(conversations|souvenirs|documents|ecran|\.bob)/|(^|/)\.venv/|(^|/)voix/'
 if git ls-files | grep -Eiq "$PRIVES"; then
   echo "  ⚠ Des fichiers privés allaient être publiés. Publication annulée :"
   git ls-files | grep -Ei "$PRIVES" | sed 's/^/     /'
@@ -57,7 +57,7 @@ fi
 python3 - <<'PY'
 import os, zipfile
 EXCLURE_DOSSIERS = {'.git','.venv','voix','__pycache__','node_modules','.bob','conversations','souvenirs','documents','ecran','_to_delete'}
-EXCLURE_FICHIERS = {'config.json','MEMOIRE.md','.DS_Store','start.bat','install-voix.bat','install-ecoute.bat','capture.js','dernier-test.txt'}
+EXCLURE_FICHIERS = {'config.json','MEMOIRE.md','calendrier.json','.DS_Store','start.bat','install-voix.bat','install-ecoute.bat','capture.js','dernier-test.txt'}
 with zipfile.ZipFile('JARVIS-Windows.zip', 'w', zipfile.ZIP_DEFLATED) as z:
     for dossier, sous, fichiers in os.walk('.'):
         sous[:] = [d for d in sous if d not in EXCLURE_DOSSIERS]

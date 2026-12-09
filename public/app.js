@@ -943,7 +943,9 @@ function commandeMusiqueLocale(texte) {
   if (!musiqueActive()) return null;
   const t = normaliser(texte).replace(/\b(hey|he|eh|ok|jarvis|s il te plait|stp)\b/g, ' ').replace(/\s+/g, ' ').trim();
   if (!t || nbMots(t) > 7 || /\b(et|pis|puis|apres|ensuite)\b/.test(t)) return null; // une 2e demande : Claude s'en occupe
-  if (/\b(arrete|arretes|stop|stoppe|ferme|fermes|coupe|coupes|eteins|enleve|ote)\b/.test(t) && !/\b(pas|minuteur|timer|rappel|alarme)\b/.test(t)) return 'arreter';
+  // « Ferme Facebook » pendant la musique, c'est pour l'ordi : on arrête seulement si rien d'autre n'est nommé
+  const autreChose = t.replace(/\b(arrete|arretes|stop|stoppe|ferme|fermes|coupe|coupes|eteins|enleve|ote|la|le|les|l|ca|ça|tout|musique|toune|chanson|video|youtube|son)\b/g, '').trim();
+  if (/\b(arrete|arretes|stop|stoppe|ferme|fermes|coupe|coupes|eteins|enleve|ote)\b/.test(t) && !/\b(pas|minuteur|timer|rappel|alarme)\b/.test(t) && !autreChose) return 'arreter';
   if (/\b(pause|attends)\b/.test(t)) return 'pause';
   if (/\b(reprends|continue|remets|repars|play)\b/.test(t)) return 'reprendre';
   if (/\b(plus fort|monte|augmente)\b/.test(t)) return 'plus fort';
@@ -1241,7 +1243,7 @@ function nettoyerPourVoix(t) {
     .replace(/`([^`]*)`/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/\[\s*GROS\s*\]/gi, '')
-    .replace(/\[\s*(MUSIQUE|VID[EÉ]O|LECTEUR|MINUTEUR|RAPPEL|ANNULER|RETENIR|OUBLIER)[^\]]*\]/gi, '')
+    .replace(/\[\s*(MUSIQUE|VID[EÉ]O|LECTEUR|MINUTEUR|RAPPEL|ANNULER|RETENIR|OUBLIER|CALENDRIER|SON|OUVRIR|FERMER)[^\]]*\]/gi, '')
     .replace(/[*_#>]+/g, '')
     .replace(/^\s*[-•]\s+/gm, '')
     .replace(/\n{2,}/g, '\n')
@@ -1380,7 +1382,10 @@ function ajusterVolumeLecteur() {
 }
 setInterval(ajusterVolumeLecteur, 300);
 function commandeLecteur(c) {
+  if (!musiqueActive()) return commandeAutreLecteur(c);
   if (c === 'stop') return arreterLecteur();
+  if (c === 'suivante') { lecteur.i++; return chargerVideo(); }
+  if (c === 'precedente') { lecteur.i = Math.max(0, lecteur.i - 1); return chargerVideo(); }
   if (!lecteur.yt || !lecteur.pret) return;
   if (c === 'pause') lecteur.yt.pauseVideo();
   else if (c === 'reprendre') lecteur.yt.playVideo();
@@ -1388,6 +1393,17 @@ function commandeLecteur(c) {
   else if (c === 'moins fort') lecteur.volume = Math.max(10, lecteur.volume - 20);
   lecteur.applique = -1;
   ajusterVolumeLecteur();
+}
+// Le lecteur de Jarvis ne joue pas : la commande va à Spotify ou au lecteur qui joue sur l'ordi
+async function commandeAutreLecteur(c) {
+  try {
+    const r = await fetch('/api/ordi/musique', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ commande: c }) }).then((x) => x.json());
+    if (r.affiche) montrerEntendu(r.affiche);
+    else if (!r.fait) montrerEntendu('🎵 Rien ne joue sur l\'ordi');
+  } catch (e) {
+    journal('musique.ordi.erreur', { commande: c, erreur: e.message });
+  }
 }
 $('btnLecteurFermer').onclick = () => arreterLecteur();
 $('btnLecteurTaille').onclick = () => $('lecteur').classList.toggle('grand');
@@ -1500,6 +1516,11 @@ function executerAction(ev) {
     enleverMinuteur(ev.id);
   } else if (ev.genre === 'memoire' && ev.texte) {
     montrerEntendu(ev.oubli ? `🗑️ Oublié : ${ev.texte}` : `📌 Retenu : ${ev.texte}`);
+  } else if (ev.genre === 'calendrier') {
+    ouvrirCalendrier(ev);
+    if (ev.titre) montrerEntendu(`📅 ${ev.titre} : ${quandCourt(ev)}`);
+  } else if (ev.genre === 'ordi' && ev.texte) {
+    montrerEntendu(ev.texte);
   }
 }
 
@@ -1638,6 +1659,50 @@ $('btnCanvas').onclick = async () => {
     else avertir('Le canvas est vide. Demande à Jarvis de te montrer quelque chose.');
   } catch {}
 };
+
+// ---------------------------------------------------------------
+// Calendrier (calendrier.html, ouvert dans le canvas)
+// ---------------------------------------------------------------
+const jourTexte = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+function ouvrirCalendrier({ vue = '', date = '', id = '' } = {}) {
+  const p = new URLSearchParams();
+  if (vue) p.set('vue', vue);
+  if (date) p.set('date', date);
+  if (id) p.set('id', id);
+  afficherDansCanvas('calendrier', 0, '/calendrier.html?' + p, '📅 Calendrier');
+  majProchain();
+}
+$('btnCalendrier').onclick = () => (ecranVisible && fichierAffiche === 'calendrier' ? cacherEcran() : ouvrirCalendrier());
+$('prochain').onclick = () => ouvrirCalendrier({ vue: 'liste' });
+
+// « Aujourd'hui 14 h », « Demain », « Jeudi 9 h 30 »
+function quandCourt(e) {
+  const d = new Date(e.date + 'T12:00:00');
+  const n = Math.round((new Date(e.date + 'T00:00:00') - new Date(jourTexte(new Date()) + 'T00:00:00')) / 864e5);
+  const jour = n === 0 ? "Aujourd'hui" : n === 1 ? 'Demain'
+    : d.toLocaleDateString('fr-CA', n < 7 ? { weekday: 'long' } : { weekday: 'long', day: 'numeric', month: 'long' });
+  const [h, m] = (e.heure || '').split(':');
+  return (jour.charAt(0).toUpperCase() + jour.slice(1)) + (e.heure ? ` ${+h} h${m === '00' ? '' : ' ' + m}` : '');
+}
+
+// Sous la date en haut : le prochain événement de la semaine
+async function majProchain() {
+  const maintenant = new Date();
+  const dans7 = new Date(maintenant.getFullYear(), maintenant.getMonth(), maintenant.getDate() + 7);
+  try {
+    const r = await (await fetch(`/api/calendrier?du=${jourTexte(maintenant)}&au=${jourTexte(dans7)}`)).json();
+    const now = jourTexte(maintenant) + ' ' + maintenant.toTimeString().slice(0, 5);
+    // Un événement de toute la journée reste affiché jusqu'au soir ; un rendez-vous, jusqu'à sa fin
+    const e = (r.evenements || []).find((x) => `${x.date} ${x.fin || x.heure || '23:59'}` >= now);
+    $('prochain').hidden = !e;
+    if (e) $('prochain').textContent = `${quandCourt(e)} · ${e.titre}`;
+  } catch (err) {
+    console.warn('[calendrier] prochain événement :', err);
+  }
+}
+majProchain();
+setInterval(majProchain, 60000);
 
 // ---------------------------------------------------------------
 // Boutons

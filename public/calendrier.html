@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Calendrier</title>
+  <link rel="stylesheet" href="calendrier.css">
+</head>
+<body>
+  <header class="tete">
+    <h1 class="titre"><span id="titre"></span> <span class="annee" id="annee"></span></h1>
+    <div class="commandes">
+      <nav class="vues" aria-label="Affichage">
+        <button type="button" data-vue="mois">Mois</button>
+        <button type="button" data-vue="liste">À venir</button>
+      </nav>
+      <div class="pas" id="pas">
+        <button type="button" class="rond" id="precedent" aria-label="Mois précédent">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>
+        </button>
+        <button type="button" class="lien" id="aujourdhui">Aujourd'hui</button>
+        <button type="button" class="rond" id="suivant" aria-label="Mois suivant">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg>
+        </button>
+      </div>
+      <button type="button" class="principal" id="ajouter">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        Ajouter
+      </button>
+    </div>
+  </header>
+
+  <p class="erreur" id="erreur" hidden></p>
+
+  <section class="mois" id="vueMois">
+    <div class="jours-semaine" id="joursSemaine"></div>
+    <div class="grille" id="grille"></div>
+  </section>
+
+  <section class="liste" id="vueListe" hidden></section>
+
+  <!-- Un jour qui a déjà des événements (clic dans le mois) -->
+  <div class="voile" id="voileJour" hidden>
+    <div class="feuille" role="dialog" aria-labelledby="jourTitre">
+      <h2 id="jourTitre"></h2>
+      <div class="evs" id="jourEvenements"></div>
+      <div class="actions">
+        <span class="espace"></span>
+        <button type="button" class="secondaire" data-fermer>Fermer</button>
+        <button type="button" class="principal" id="jourAjouter">Ajouter ce jour-là</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Ajouter ou modifier -->
+  <div class="voile" id="voileForm" hidden>
+    <form class="feuille" id="form" autocomplete="off" role="dialog" aria-labelledby="formTitre">
+      <h2 id="formTitre">Ajouter</h2>
+      <label class="champ quoi">Quoi
+        <input name="titre" maxlength="120" required placeholder="Dentiste, fête de Julie, vidange…">
+      </label>
+      <div class="rangee">
+        <label class="champ"><span id="libelleDate">Jour</span>
+          <input name="date" type="date" required>
+        </label>
+        <label class="champ">Heure
+          <input name="heure" type="time">
+        </label>
+        <label class="champ">Fin
+          <input name="fin" type="time">
+        </label>
+      </div>
+      <p class="indice">Sans heure, c'est pour toute la journée.</p>
+      <fieldset class="repete">
+        <legend>Revient</legend>
+        <label><input type="radio" name="repete" value="" checked><span>Une fois</span></label>
+        <label><input type="radio" name="repete" value="semaine"><span>Chaque semaine</span></label>
+        <label><input type="radio" name="repete" value="mois"><span>Chaque mois</span></label>
+        <label><input type="radio" name="repete" value="annee"><span>Chaque année</span></label>
+      </fieldset>
+      <p class="erreur" id="formErreur" hidden></p>
+      <div class="actions">
+        <button type="button" class="effacer" id="effacer" hidden>Effacer</button>
+        <span class="espace"></span>
+        <button type="button" class="secondaire" data-fermer>Annuler</button>
+        <button type="submit" class="principal">Enregistrer</button>
+      </div>
+    </form>
+  </div>
+
+  <script src="calendrier.js"></script>
+</body>
+</html>

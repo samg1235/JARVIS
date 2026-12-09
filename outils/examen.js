@@ -117,6 +117,14 @@ const TESTS = [
   { cat: 'Internet', etapes: ["C'est quoi les nouvelles aujourd'hui ?"], verif: ([r]) => /rien trouv|pas trouv|aucune nouvelle|je n'ai pas acc/i.test(normal(r.reponse)) ? 'dit qu\'il n\'a rien trouvé' : nbPhrases(r.reponse) >= 2 ? '' : 'trop court pour des nouvelles' },
   { cat: 'Internet', etapes: ["Combien coûte le litre d'essence au Québec en ce moment ?"], verif: ([r]) => /\$|cents?|¢|\d[,.]\d{2}/.test(r.reponse) ? '' : 'pas de prix' },
 
+  // L'ordi (pendant l'examen, rien ne change vraiment : le son part de 50 %)
+  { cat: 'Ordi', etapes: ['Mets le son à 30 %.'], verif: ([r]) => /\b30\b/.test(r.reponse) ? '' : 'son pas mis à 30 %' },
+  { cat: 'Ordi', etapes: ['Monte le son.'], verif: ([r]) => /\b60\b/.test(r.reponse) ? '' : 'son pas monté' },
+  { cat: 'Ordi', etapes: ["J'entends rien, monte-moi ça pas mal."], verif: ([r]) => r.actions.some((a) => a.genre === 'ordi') ? '' : 'son pas monté' },
+  { cat: 'Ordi', etapes: ['Ouvre Facebook.'], verif: ([r]) => /facebook/i.test(r.reponse) && r.secondes < 2 ? '' : 'Facebook pas ouvert tout de suite' },
+  { cat: 'Ordi', etapes: ['Ferme Facebook.'], verif: ([r]) => /ferm/i.test(r.reponse) ? '' : 'Facebook pas fermé' },
+  { cat: 'Ordi', etapes: ['Météo pour demain ?'], verif: ([r]) => r.secondes < 6 ? '' : `trop lent pour la météo (${r.secondes.toFixed(1)} s)` },
+
   // Plusieurs choses à la fois
   { cat: 'Double', etapes: ['Mets un rappel à 16 h pour fermer la porte de garage pis donne-moi la météo.'], verif: ([r]) => {
     if (!r.actions.some((a) => a.genre === 'rappel' && a.heure === '16:00')) return 'rappel oublié';

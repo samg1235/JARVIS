@@ -38,6 +38,9 @@ connecte-toi avec le compte Claude, puis tape `/exit`.
   « **Oublie** ma scie à table » → c'est effacé de sa mémoire, de ses fiches et des anciennes conversations.
   Le reste, il le trie tout seul après chaque conversation : il garde ce qui est important (projets, mesures,
   matériaux, équipement, décisions) et laisse faire la jasette.
+- **Calendrier** : le bouton 📅 en haut, ou à la voix : « mets le dentiste jeudi à 2 h », « qu'est-ce que j'ai cette semaine ? »,
+  « déplace le dentiste à vendredi », « enlève le dentiste ». Les fêtes peuvent revenir chaque année.
+  Le prochain rendez-vous de la semaine s'affiche sous la date. Tout est gardé dans `bob/calendrier.json`.
 - Le ⚙️ en haut à droite : nom, phrase de réveil, phrase de fin, voix, dossiers à consulter.
 
 ## Les dossiers

@@ -245,6 +245,152 @@ function etatMinuteurs() {
   return l.length ? 'Minuteurs et rappels en cours (pour en corriger un : [ANNULER: id] puis le nouveau) :\n' + l.join('\n') : '';
 }
 
+// =====================================================================
+// Calendrier : bob/calendrier.json, rempli à l'écran (calendrier.html) ou à la voix ([CALENDRIER: …])
+// Un événement : { id, titre, date: 'AAAA-MM-JJ', heure: 'HH:MM' ou '', fin: 'HH:MM' ou '', repete: '' | 'semaine' | 'mois' | 'annee' }
+// =====================================================================
+const CALENDRIER = path.join(WS, 'calendrier.json');
+const REPETITIONS = ['', 'semaine', 'mois', 'annee'];
+
+function lireCalendrier() {
+  let brut;
+  try { brut = fs.readFileSync(CALENDRIER, 'utf8'); } catch { return []; }
+  try {
+    const liste = JSON.parse(brut);
+    if (Array.isArray(liste)) return liste;
+  } catch {}
+  // Fichier abîmé : on le met de côté au lieu de l'écraser au prochain ajout
+  const copie = CALENDRIER.replace(/\.json$/, `-illisible-${Date.now()}.json`);
+  fs.renameSync(CALENDRIER, copie);
+  console.log('[calendrier] fichier illisible, mis de côté :', path.basename(copie));
+  journal('calendrier.illisible', { copie: path.basename(copie) });
+  return [];
+}
+function ecrireCalendrier(liste) {
+  // Écrit à côté puis remplace : une panne au milieu ne laisse jamais un fichier à moitié écrit
+  fs.writeFileSync(CALENDRIER + '.tmp', JSON.stringify(liste, null, 1), 'utf8');
+  fs.renameSync(CALENDRIER + '.tmp', CALENDRIER);
+}
+function versionCalendrier() {
+  try { return Math.round(fs.statSync(CALENDRIER).mtimeMs); } catch { return 0; }
+}
+
+const deuxChiffres = (n) => String(n).padStart(2, '0');
+const texteDate = (d) => `${d.getFullYear()}-${deuxChiffres(d.getMonth() + 1)}-${deuxChiffres(d.getDate())}`;
+function dateValide(t) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(t || ''));
+  if (!m) return false;
+  const d = new Date(+m[1], +m[2] - 1, +m[3]);
+  return d.getMonth() === +m[2] - 1 && d.getDate() === +m[3];
+}
+const heureValide = (t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t);
+
+// Ce qui arrive de la page ou d'une marque de Jarvis : on garde seulement ce qui a du sens
+function evenementValide(e) {
+  const titre = String(e.titre || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const date = String(e.date || '').trim();
+  const heure = String(e.heure || '').trim();
+  let fin = heure ? String(e.fin || '').trim() : '';
+  const repete = REPETITIONS.includes(e.repete) ? e.repete : '';
+  if (!titre || !dateValide(date) || (heure && !heureValide(heure)) || (fin && !heureValide(fin))) return null;
+  if (fin <= heure) fin = ''; // une fin avant le début (« de 2 h à 1 h ») n'a pas de sens : on garde le début
+  return { titre, date, heure, fin, repete };
+}
+
+function ajouterEvenement(donnees) {
+  const ev = evenementValide(donnees);
+  if (!ev) return null;
+  const liste = lireCalendrier();
+  let id;
+  do id = 'e' + Math.random().toString(36).slice(2, 5); while (liste.some((e) => e.id === id)); // court : Jarvis s'en sert pour corriger
+  const nouveau = { id, ...ev };
+  liste.push(nouveau);
+  ecrireCalendrier(liste);
+  journal('calendrier.ajout', { id });
+  return nouveau;
+}
+function changerEvenement(id, donnees) {
+  const liste = lireCalendrier();
+  const i = liste.findIndex((e) => e.id === id);
+  if (i < 0) return null;
+  const ev = evenementValide({ ...liste[i], ...donnees });
+  if (!ev) return null;
+  liste[i] = { id, ...ev };
+  ecrireCalendrier(liste);
+  journal('calendrier.changement', { id });
+  return liste[i];
+}
+function enleverEvenement(id) {
+  const liste = lireCalendrier();
+  const reste = liste.filter((e) => e.id !== id);
+  if (reste.length === liste.length) return false;
+  ecrireCalendrier(reste);
+  journal('calendrier.effacement', { id });
+  return true;
+}
+
+// Les jours où un événement tombe entre du et au (inclus), répétitions comprises
+function joursDe(e, du, au) {
+  if (!e.repete) return e.date >= du && e.date <= au ? [e.date] : [];
+  const [a, m, j] = e.date.split('-').map(Number);
+  const debut = new Date(a, m - 1, j);
+  const depart = new Date(du + 'T00:00:00');
+  // On saute directement près de « du » (une fête ajoutée il y a 20 ans ne fait pas 20 tours pour rien)
+  let n = 0;
+  if (depart > debut) {
+    n = e.repete === 'semaine' ? Math.floor((depart - debut) / (7 * 864e5))
+      : e.repete === 'mois' ? (depart.getFullYear() - a) * 12 + depart.getMonth() - (m - 1)
+        : depart.getFullYear() - a;
+    n = Math.max(0, n - 1);
+  }
+  const jours = [];
+  for (const fin = n + 600; n < fin; n++) {
+    const d = e.repete === 'semaine' ? new Date(a, m - 1, j + 7 * n)
+      : e.repete === 'mois' ? new Date(a, m - 1 + n, j) : new Date(a + n, m - 1, j);
+    if (e.repete !== 'semaine' && d.getDate() !== j) continue; // pas de 31 avril ; le 29 février, seulement les années bissextiles
+    const t = texteDate(d);
+    if (t > au) break;
+    if (t >= du) jours.push(t);
+  }
+  return jours;
+}
+function occurrences(du, au) {
+  const l = [];
+  for (const e of lireCalendrier()) for (const date of joursDe(e, du, au)) l.push({ ...e, date, debut: e.date });
+  return l.sort((x, y) => (x.date + x.heure).localeCompare(y.date + y.heure));
+}
+
+// Ce qui s'en vient, pour que Jarvis réponde et corrige sans chercher.
+// Les jours qui viennent sont écrits en toutes lettres : « jeudi » devient la bonne date du premier coup.
+function etatCalendrier() {
+  const auj = new Date();
+  const jour = (d) => d.toLocaleDateString('fr-CA', { weekday: 'long', day: 'numeric', month: 'long' });
+  const semaine = [];
+  for (let i = 1; i <= 7; i++) {
+    const d = new Date(auj.getFullYear(), auj.getMonth(), auj.getDate() + i);
+    semaine.push(`${jour(d)} = ${texteDate(d)}`);
+  }
+  const dans60 = new Date(auj.getFullYear(), auj.getMonth(), auj.getDate() + 60);
+  const quand = (e) => {
+    const d = new Date(e.date + 'T12:00:00');
+    return `${jour(d)} (${e.date})${e.heure ? ' ' + e.heure + (e.fin ? '-' + e.fin : '') : ', toute la journée'}`;
+  };
+  const revient = { semaine: ', chaque semaine', mois: ', chaque mois', annee: ', chaque année' };
+  const ligne = (e) => `- ${e.id} : ${quand(e)} : ${e.titre}${revient[e.repete] || ''}`;
+  const proches = occurrences(texteDate(auj), texteDate(dans60)).slice(0, 25);
+  // Plus loin (une fête en mars, un rendez-vous dans 3 mois) : une ligne par événement, à sa prochaine date,
+  // pour que Jarvis puisse aussi le déplacer ou l'enlever
+  const vus = new Set(proches.map((e) => e.id));
+  const apres = texteDate(new Date(dans60.getFullYear(), dans60.getMonth(), dans60.getDate() + 1));
+  const dansUnAn = texteDate(new Date(auj.getFullYear() + 1, auj.getMonth(), auj.getDate() + 1));
+  const loin = lireCalendrier().filter((e) => !vus.has(e.id))
+    .map((e) => ({ ...e, date: joursDe(e, apres, dansUnAn)[0] })).filter((e) => e.date)
+    .sort((x, y) => x.date.localeCompare(y.date)).slice(0, 25);
+  return `Les 7 prochains jours : ${semaine.join(' ; ')}.\n` +
+    'Son calendrier, 60 prochains jours (id : quand : quoi) :\n' + (proches.length ? proches.map(ligne).join('\n') : '- rien de prévu') +
+    (loin.length ? '\nPlus loin :\n' + loin.map(ligne).join('\n') : '');
+}
+
 // Durée dite à voix haute → secondes (« 10 minutes », « une heure et demie », « 1 minute 30 »)
 const NOMBRES = { un: 1, une: 1, deux: 2, trois: 3, quatre: 4, cinq: 5, six: 6, sept: 7, huit: 8, neuf: 9, dix: 10,
   onze: 11, douze: 12, treize: 13, quatorze: 14, quinze: 15, seize: 16, vingt: 20, trente: 30, quarante: 40, cinquante: 50 };
@@ -286,14 +432,19 @@ function reponseLocale(t, cfg) {
   if (new RegExp(`^${POLI}(on est quel jour|quel jour on est|quel jour sommes nous|c est quel jour|on est le combien|quelle date on est|c est quoi la date|quelle est la date|quelle date|la date)( aujourd hui| d aujourd hui)?${FIN_POLI}$`).test(t))
     return { texte: `On est le ${m.date}.` };
   const mots = t.split(/\s+/).length;
-  if (mots <= 8 && /\b(musique|video|youtube|toune|chanson)\b/.test(t)) {
+  // « Ferme YouTube » parle de l'onglet du navigateur (voir reponseOrdi), pas du lecteur de Jarvis
+  const ongletYoutube = /\b(ouvre|ouvrir|ferme|fermer|quitte)\b/.test(t) && /\byoutube\b/.test(t) && !/\b(musique|video|toune|chanson)\b/.test(t);
+  if (mots <= 8 && /\b(musique|video|youtube|toune|chanson)\b/.test(t) && !ongletYoutube) {
     const c = /\b(arrete|arreter|stop|stoppe|coupe|ferme|enleve)\b/.test(t) ? 'stop'
       : /\bpause\b/.test(t) ? 'pause'
       : /^(repars|reprends|reprend|remets|continue|relance)( la| le)? (musique|video|toune|chanson)$/.test(t) ? 'reprendre'
+      : /\b(suivante|prochaine|skip|next)\b/.test(t) ? 'suivante'
+      : /\b(precedente|d avant)\b/.test(t) ? 'precedente'
       : /\b(monte|plus fort|augmente)\b/.test(t) ? 'plus fort'
       : /\b(baisse|moins fort|diminue)\b/.test(t) ? 'moins fort' : null;
     if (c) return { texte: '', actions: [{ genre: 'lecteur', commande: c }] };
   }
+  if (/^(mets |met |mettre )?(sur )?pause$/.test(t)) return { texte: '', actions: [{ genre: 'lecteur', commande: 'pause' }] };
   if (/\b(minuteur|minuterie|chrono|chronometre|timer)\b/.test(t)) {
     if (/\b(arrete|arreter|annule|annuler|enleve|stop|stoppe)\b/.test(t))
       return { texte: 'Minuteur annulé.', actions: [{ genre: 'minuteur', stop: true }] };
@@ -301,6 +452,344 @@ function reponseLocale(t, cfg) {
     if (sec >= 5) return { texte: `Minuteur de ${dureeTexte(sec)}, c'est parti.`, actions: [{ genre: 'minuteur', secondes: sec, libelle: '' }] };
   }
   return null;
+}
+
+// =====================================================================
+// L'ordi : le son, la musique de Spotify ou d'un autre lecteur, ouvrir et fermer des sites et des programmes.
+// Le travail dans Windows se fait dans outils/ordi.ps1 ; ici, on comprend la demande.
+// =====================================================================
+const ORDI = path.join(ROOT, 'outils', 'ordi.ps1');
+function ordi(action, valeur = '') {
+  if (!IS_WIN) return Promise.resolve({ ok: false, erreur: 'seulement sur Windows' });
+  // L'examen (outils/examen.js) ne touche pas à l'ordi : il fait comme si tout avait marché, à partir de 50 %
+  if (modeExamen && action !== 'applis') {
+    const m = /^([+-]?)(\d{1,3})$/.exec(valeur);
+    const volume = !m ? 50 : m[1] === '+' ? 50 + Number(m[2]) : m[1] === '-' ? 50 - Number(m[2]) : Number(m[2]);
+    return Promise.resolve({ ok: true, volume, muet: action === 'muet' && valeur !== 'non', fait: true, comment: 'examen' });
+  }
+  return new Promise((resolve) => {
+    let sortie = '';
+    const p = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ORDI, action, String(valeur)], { windowsHide: true });
+    const delai = setTimeout(() => tuerProc(p), 20000);
+    p.stdout.setEncoding('utf8');
+    p.stdout.on('data', (d) => { sortie += d; });
+    p.on('error', (e) => { clearTimeout(delai); resolve({ ok: false, erreur: e.message }); });
+    p.on('close', () => {
+      clearTimeout(delai);
+      const ligne = sortie.trim().split(/\r?\n/).pop() || '';
+      try { resolve(JSON.parse(ligne)); } catch { resolve({ ok: false, erreur: 'réponse illisible : ' + sortie.slice(0, 200) }); }
+    });
+  });
+}
+function lancerDetache(cmd, args) {
+  if (modeExamen) return;
+  const p = spawn(cmd, args, { detached: true, stdio: 'ignore' });
+  p.on('error', (e) => console.log(`[ordi] ${cmd} impossible :`, e.message));
+  p.unref();
+}
+const simple = (t) => String(t || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]/g, '');
+
+// Le son de l'ordi. c : « 30 », « +10 », « -10 », « coupe » ou « remets »
+async function reglerSon(c) {
+  const r = c === 'coupe' ? await ordi('muet', 'oui') : c === 'remets' ? await ordi('muet', 'non') : await ordi('volume', c);
+  if (!r.ok) { console.log('[ordi] son :', r.erreur); return { texte: 'J\'ai pas réussi à changer le son.' }; }
+  journal('ordi.son', { commande: c, volume: r.volume, muet: r.muet });
+  if (r.muet) return { texte: '', affiche: '🔇 Son coupé' }; // il n'entendrait pas la réponse
+  return { texte: `Son à ${r.volume} pour cent.`, affiche: `🔊 Son à ${r.volume} %` };
+}
+const NOMBRES_SON = { cent: 100, 'quatre vingt dix': 90, 'quatre vingt': 80, 'soixante quinze': 75, 'soixante dix': 70, soixante: 60,
+  'cinquante cinq': 55, cinquante: 50, 'quarante cinq': 45, quarante: 40, 'trente cinq': 35, trente: 30, 'vingt cinq': 25,
+  vingt: 20, quinze: 15, dix: 10, cinq: 5 };
+// Le nombre qui suit « à », « de » ou « sur » : « mets le son à trente », « monte le son de 10 »
+function nombreDit(t) {
+  for (const m of t.matchAll(/\b(?:a|de|sur) (\S+(?: \S+){0,2})/g)) {
+    const chiffres = m[1].match(/^\d{1,3}\b/);
+    if (chiffres) return Math.min(100, Number(chiffres[0]));
+    for (const [mot, n] of Object.entries(NOMBRES_SON)) if (new RegExp(`^${mot}\\b`).test(m[1])) return n;
+  }
+  return null;
+}
+// Une demande pour le son commence par ce qu'il faut faire ; « le son du moteur monte à 3000 tours » n'en est pas une
+const COMMANDE_SON = /^(?:(?:peux tu|tu peux|pourrais tu)\s+)?(?:mets|met|mettre|monte|montes|monter|baisse|baisses|baisser|augmente|diminue|hausse|coupe|coupes|couper|ferme|fermes|eteins|remets|remet|rallume|reactive|ouvre|enleve|mute|unmute|parle|plus|moins|son|volume)\b/;
+
+// Les programmes du menu Démarrer (Spotify, Calculatrice, Word…), relus au plus toutes les 10 minutes
+let applis = { liste: [], quand: 0 };
+async function listeApplis() {
+  if (applis.liste.length && Date.now() - applis.quand < 10 * 60000) return applis.liste;
+  const r = await ordi('applis');
+  if (r.ok) applis = { liste: (r.applis || []).map((a) => ({ ...a, simple: simple(a.nom) })), quand: Date.now() };
+  else console.log('[ordi] liste des programmes impossible :', r.erreur);
+  return applis.liste;
+}
+// titre : un mot qu'on retrouve dans le titre de l'onglet, pour le fermer ensuite
+const SITES = [
+  { mots: ['facebook', 'fb'], nom: 'Facebook', url: 'https://www.facebook.com/' },
+  { mots: ['marketplace'], nom: 'Marketplace', url: 'https://www.facebook.com/marketplace/' },
+  { mots: ['messenger'], nom: 'Messenger', url: 'https://www.messenger.com/' },
+  { mots: ['youtube'], nom: 'YouTube', url: 'https://www.youtube.com/' },
+  { mots: ['gmail'], nom: 'Gmail', url: 'https://mail.google.com/' },
+  { mots: ['hotmail', 'outlook'], nom: 'Outlook', url: 'https://outlook.live.com/mail/' },
+  { mots: ['google maps', 'maps', 'google map'], nom: 'Google Maps', url: 'https://www.google.com/maps' },
+  { mots: ['google'], nom: 'Google', url: 'https://www.google.com/' },
+  { mots: ['kijiji'], nom: 'Kijiji', url: 'https://www.kijiji.ca/' },
+  { mots: ['amazon'], nom: 'Amazon', url: 'https://www.amazon.ca/' },
+  { mots: ['netflix'], nom: 'Netflix', url: 'https://www.netflix.com/' },
+  { mots: ['spotify'], nom: 'Spotify', url: 'https://open.spotify.com/' },
+  { mots: ['instagram'], nom: 'Instagram', url: 'https://www.instagram.com/' },
+  { mots: ['radio canada'], nom: 'Radio-Canada', url: 'https://ici.radio-canada.ca/' },
+  { mots: ['la presse'], nom: 'La Presse', url: 'https://www.lapresse.ca/' },
+  { mots: ['tva nouvelles', 'tva'], nom: 'TVA Nouvelles', url: 'https://www.tvanouvelles.ca/', titre: 'TVA' },
+  { mots: ['meteomedia', 'meteo media'], nom: 'MétéoMédia', url: 'https://www.meteomedia.com/ca/', titre: 'MétéoMédia' },
+  { mots: ['canadian tire'], nom: 'Canadian Tire', url: 'https://www.canadiantire.ca/fr.html' },
+  { mots: ['home depot'], nom: 'Home Depot', url: 'https://www.homedepot.ca/fr/accueil.html' },
+  { mots: ['rona'], nom: 'RONA', url: 'https://www.rona.ca/fr' },
+  { mots: ['princess auto'], nom: 'Princess Auto', url: 'https://www.princessauto.com/fr/' },
+].map((s) => ({ ...s, simples: s.mots.map(simple) }));
+
+// Un programme installé au nom exact passe avant un site (« Spotify » ouvre l'appli s'il l'a), puis un site connu,
+// puis un programme au nom proche (« explorateur » → « Explorateur de fichiers »)
+async function trouverCible(cible) {
+  const s = simple(cible);
+  if (s.length < 2) return null;
+  const liste = await listeApplis();
+  const appli = (a) => ({ genre: 'appli', nom: a.nom, id: a.id, cherche: a.nom });
+  const exact = liste.find((a) => a.simple === s);
+  if (exact) return appli(exact);
+  const site = SITES.find((x) => x.simples.includes(s));
+  if (site) return { genre: 'site', nom: site.nom, url: site.url, cherche: site.titre || site.nom };
+  if (s.length < 4) return null;
+  const proches = liste.filter((a) => a.simple.includes(s))
+    .sort((a, b) => (b.simple.startsWith(s) - a.simple.startsWith(s)) || a.simple.length - b.simple.length);
+  return proches.length ? appli(proches[0]) : null;
+}
+// Une adresse donnée par Claude (« canac.ca ») : seulement une page web
+function adresseWeb(t) {
+  if (/\s/.test(t) || !/\./.test(t)) return null;
+  let u;
+  try { u = new URL(/^https?:\/\//i.test(t) ? t : 'https://' + t); } catch { return null; }
+  if (!/^https?:$/.test(u.protocol) || u.username || u.password || !/\.[a-z]{2,}$/i.test(u.hostname)) return null;
+  return u;
+}
+
+let dernierOuvert = null; // pour « ferme ça » quand Jarvis est au premier plan
+async function ouvrirSurOrdi(demande) {
+  const u = adresseWeb(demande.trim());
+  const nomSite = u && u.hostname.replace(/^www\./, '').split('.')[0];
+  const c = u ? { genre: 'site', nom: nomSite, url: u.href, cherche: nomSite } : await trouverCible(demande);
+  if (!c) return null;
+  if (c.genre === 'site') lancerDetache('rundll32.exe', ['url.dll,FileProtocolHandler', c.url]);
+  else lancerDetache('explorer.exe', ['shell:AppsFolder\\' + c.id]);
+  dernierOuvert = c;
+  journal('ordi.ouvrir', { nom: c.nom, genre: c.genre });
+  return c;
+}
+
+const FENETRE_DEVANT = /^(ca|cela|ceci|la|le|tout ca|cette fenetre|la fenetre|cette page|la page|l onglet|cet onglet|ce site|ce programme|cette application|cette appli)?$/;
+async function fermerSurOrdi(cible) {
+  let r, nom = '';
+  if (FENETRE_DEVANT.test(cible)) {
+    r = await ordi('fermer', '');
+    // Jarvis est devant (on vient de lui parler) : « ça », c'est ce qu'il vient d'ouvrir
+    if (!r.ok && (r.erreur === 'jarvis' || r.erreur === 'introuvable') && dernierOuvert) {
+      nom = dernierOuvert.nom;
+      r = await ordi('fermer', dernierOuvert.cherche);
+    }
+  } else {
+    const c = await trouverCible(cible);
+    nom = c ? c.nom : cible;
+    // Un mot trop court se trouve dans le titre de n'importe quelle fenêtre
+    r = c || simple(cible).length >= 4 ? await ordi('fermer', c ? c.cherche : cible) : { ok: false, erreur: 'introuvable' };
+  }
+  if (r.ok && dernierOuvert && nom === dernierOuvert.nom) dernierOuvert = null;
+  journal('ordi.fermer', { cible, ok: r.ok, comment: r.comment || r.erreur });
+  if (r.ok) return { texte: 'C\'est fermé.' };
+  if (r.erreur === 'introuvable' || r.erreur === 'jarvis') return { texte: nom ? `Je vois pas ${nom} d'ouvert.` : 'Je vois rien à fermer.' };
+  console.log('[ordi] fermer :', r.erreur || r.comment);
+  return { texte: 'J\'ai pas réussi à le fermer.' };
+}
+
+// « l'application Spotify », « le site de Radio-Canada », « moi Facebook s'il te plaît » → ce qu'il faut ouvrir ou fermer
+function cibleDe(reste) {
+  return reste
+    .replace(/\b(s il te plait|s il vous plait|stp|svp|jarvis|pour moi|sur l ordi|sur l ordinateur|dans le navigateur|sur internet)\b/g, ' ')
+    .replace(/^\s*(moi|nous)\s+/, ' ')
+    .replace(/^\s*((le|la|les|l|mon|ma|mes|un|une)\s+)?((site|page|application|appli|app|programme|logiciel)\s+((de|du|des|d)\s+)?)?((le|la|les|l)\s+)?/, '')
+    .replace(/\s+/g, ' ').trim();
+}
+// Ce qui appartient à Jarvis lui-même (son canvas, son calendrier, sa musique) : pas des programmes de l'ordi
+const A_JARVIS = /^(calendrier|agenda|canvas|ecran|plans?|documents?|fichiers?|notes?|dossiers?|musique|videos?|lecteur|minuteurs?|rappels?|reglages|historique|conversation|memoire|porte|portes|lumieres?)\b/;
+
+// Le son, ouvrir et fermer : tout de suite, sans modèle. null = Claude s'en occupe.
+async function reponseOrdi(t) {
+  if (!IS_WIN) return null;
+  t = t.replace(/\b(hey|ok|jarvis|s il te plait|s il vous plait|stp|svp)\b/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!t || t.split(' ').length > 12 || /\b(et|pis|puis|apres|ensuite)\b/.test(t)) return null; // deux demandes : Claude fait les deux
+
+  if (/\b(le son|du son|au son|volume|sourdine|mute|unmute)\b/.test(t) || /^(parle )?(plus|moins) fort$/.test(t)) {
+    if (t.split(' ').length <= 7 && /\b(combien|quel volume|niveau)\b/.test(t)) {
+      const r = await ordi('volume');
+      if (r.ok) return { texte: r.muet ? 'Le son est coupé.' : `Le son est à ${r.volume} pour cent.` };
+      return null;
+    }
+    if (t.split(' ').length > 8 || !COMMANDE_SON.test(t)) return null;
+    const n = nombreDit(t);
+    const monte = /\b(monte|montes|augmente|hausse|plus fort|plus haut)\b/.test(t);
+    const baisse = /\b(baisse|baisses|diminue|moins fort|plus bas)\b/.test(t);
+    let c = null;
+    if (/\b(au max|au maximum|a fond|au boutte)\b/.test(t)) c = '100';
+    else if (n !== null && (monte || baisse) && /\bde \S+/.test(t)) c = (baisse ? '-' : '+') + n; // « monte le son de 10 »
+    else if (n !== null) c = String(n);
+    else if (/\b(remets|remet|rallume|reactive|ouvre|enleve la sourdine|unmute)\b/.test(t)) c = 'remets';
+    else if (/\b(coupe|coupes|ferme|eteins|mute|sourdine)\b/.test(t)) c = 'coupe';
+    else if (monte || baisse) c = (baisse ? '-' : '+') + (/\bun peu\b/.test(t) ? 5 : /\b(beaucoup|encore plus|ben plus)\b/.test(t) ? 20 : 10);
+    if (c) {
+      const r = await reglerSon(c);
+      return { texte: r.texte, actions: r.affiche ? [{ genre: 'ordi', texte: r.affiche }] : [] };
+    }
+    return null;
+  }
+
+  const ouvre = t.match(/^(?:(?:peux tu|tu peux|veux tu|pourrais tu)\s+)?(?:m\s+|me\s+)?(?:ouvre|ouvres|ouvrir|ouvrez|lance|lances|lancer|demarre|demarrer)\s+(.+)$/);
+  if (ouvre) {
+    const cible = cibleDe(ouvre[1]);
+    if (!cible || A_JARVIS.test(cible)) return null;
+    const c = await ouvrirSurOrdi(cible);
+    return c ? { texte: `J'ouvre ${c.nom}.` } : null; // pas trouvé : Claude essaie (un site qu'il connaît)
+  }
+  const ferme = t.match(/^(?:(?:peux tu|tu peux)\s+)?(?:me\s+)?(?:ferme|fermes|fermer|fermez|quitte|quitter)\b\s*(.*)$/);
+  if (ferme) {
+    const cible = cibleDe(ferme[1]);
+    if (A_JARVIS.test(cible)) return null;
+    return fermerSurOrdi(cible);
+  }
+  return null;
+}
+
+// =====================================================================
+// Météo et nouvelles : gardées prêtes, pour répondre en 2 secondes au lieu de chercher sur Internet.
+// Météo : Open-Meteo (gratuit, sans clé). Alertes : Environnement Canada. Nouvelles : Radio-Canada.
+// =====================================================================
+const MOTS_METEO = /\b(meteo|temperature|degres|quel temps|le temps qu il|temps dehors|il fait (froid|chaud|beau|frette|doux)|il va faire|pleuvoir|pleut|pluie|neige|neiger|tempete|verglas|vent|venteux|parapluie|froid|chaud|frette|avertissement|previsions?)\b/;
+const MOTS_NOUVELLES = /\b(nouvelles|actualites?|manchettes?|news|quoi de neuf|les infos)\b/;
+const FRAICHEUR_INFOS = 15 * 60000;
+const POUR_LES_SITES = { 'User-Agent': 'Jarvis (assistant vocal)' };
+const infos = { lieu: null, meteo: null, nouvelles: null, enCours: {} };
+
+const CIEL = { 0: 'ciel dégagé', 1: 'plutôt dégagé', 2: 'partiellement nuageux', 3: 'nuageux', 45: 'brouillard', 48: 'brouillard givrant',
+  51: 'bruine faible', 53: 'bruine', 55: 'forte bruine', 56: 'bruine verglaçante', 57: 'bruine verglaçante', 61: 'pluie faible', 63: 'pluie',
+  65: 'forte pluie', 66: 'pluie verglaçante', 67: 'forte pluie verglaçante', 71: 'neige faible', 73: 'neige', 75: 'forte neige', 77: 'grésil',
+  80: 'averses', 81: 'averses', 82: 'fortes averses', 85: 'averses de neige', 86: 'fortes averses de neige', 95: 'orages',
+  96: 'orages avec grêle', 99: 'orages avec grêle' };
+const heureCourte = (d = new Date()) => d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+const villeMeteo = (cfg) => (cfg.ville || 'Québec').trim();
+
+async function lireJSON(url) {
+  const r = await fetch(url, { headers: POUR_LES_SITES, signal: AbortSignal.timeout(8000) });
+  if (!r.ok) throw new Error(`${r.status} sur ${new URL(url).hostname}`);
+  return r.json();
+}
+async function lieuMeteo(cfg) {
+  const ville = villeMeteo(cfg);
+  if (infos.lieu && infos.lieu.ville === ville) return infos.lieu;
+  const d = await lireJSON(`https://geocoding-api.open-meteo.com/v1/search?count=5&language=fr&countryCode=CA&name=${encodeURIComponent(ville)}`);
+  const l = d.results || [];
+  const r = l.find((x) => x.admin1 === 'Québec') || l[0];
+  if (!r) throw new Error('ville introuvable : ' + ville);
+  return (infos.lieu = { ville, nom: r.name, lat: r.latitude, lon: r.longitude });
+}
+
+async function chargerMeteo(cfg) {
+  const l = await lieuMeteo(cfg);
+  const b = 0.01; // les alertes qui touchent sa ville
+  const [m, alertes] = await Promise.all([
+    lireJSON(`https://api.open-meteo.com/v1/forecast?latitude=${l.lat}&longitude=${l.lon}&timezone=auto&forecast_days=7&forecast_hours=24` +
+      '&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,wind_gusts_10m' +
+      '&hourly=temperature_2m,precipitation_probability,weather_code' +
+      '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,rain_sum,snowfall_sum,wind_gusts_10m_max'),
+    lireJSON(`https://api.weather.gc.ca/collections/weather-alerts/items?f=json&lang=fr&bbox=${l.lon - b},${l.lat - b},${l.lon + b},${l.lat + b}`)
+      .catch((e) => { console.log('[météo] alertes pas disponibles :', e.message); return null; }),
+  ]);
+  const deg = (x) => `${Math.round(x)} °C`;
+  const c = m.current;
+  const lignes = [`Météo à ${l.nom} (données de ${heureCourte()}) :`,
+    `Maintenant : ${deg(c.temperature_2m)} (ressenti ${deg(c.apparent_temperature)}), ${CIEL[c.weather_code] || 'ciel inconnu'}, ` +
+    `vent ${Math.round(c.wind_speed_10m)} km/h, rafales ${Math.round(c.wind_gusts_10m)} km/h.`];
+  const h = m.hourly, heures = [];
+  for (let i = 1; i < h.time.length; i += 3) {
+    const p = h.precipitation_probability[i];
+    heures.push(`${Number(h.time[i].slice(11, 13))} h : ${deg(h.temperature_2m[i])}, ${CIEL[h.weather_code[i]] || '?'}${p >= 20 ? `, ${p} % de chances de précipitations` : ''}`);
+  }
+  lignes.push(`Prochaines heures : ${heures.join(' ; ')}.`);
+  const d = m.daily;
+  d.time.forEach((t, i) => {
+    const date = new Date(t + 'T12:00:00');
+    const jour = i === 0 ? 'Aujourd\'hui' : i === 1 ? 'Demain' : date.toLocaleDateString('fr-CA', { weekday: 'long' });
+    const precip = [];
+    if (d.snowfall_sum[i] >= 0.5) precip.push(`neige ${Math.round(d.snowfall_sum[i])} cm`);
+    if (d.rain_sum[i] >= 0.5) precip.push(`pluie ${Math.round(d.rain_sum[i])} mm`);
+    const p = d.precipitation_probability_max[i];
+    lignes.push(`${jour} ${date.toLocaleDateString('fr-CA', { day: 'numeric', month: 'long' })} : ${CIEL[d.weather_code[i]] || '?'}, ` +
+      `minimum ${deg(d.temperature_2m_min[i])}, maximum ${deg(d.temperature_2m_max[i])}` +
+      `${precip.length ? ', ' + precip.join(' et ') : ''}${typeof p === 'number' ? `, ${p} % de chances de précipitations` : ''}, ` +
+      `rafales jusqu'à ${Math.round(d.wind_gusts_10m_max[i])} km/h.`);
+  });
+  if (!alertes) lignes.push('Alertes d\'Environnement Canada : pas disponibles en ce moment.');
+  else {
+    const vues = new Set();
+    const actives = (alertes.features || []).map((f) => f.properties)
+      .filter((p) => p.status_en !== 'ended' && new Date(p.expiration_datetime) > Date.now())
+      .filter((p) => !vues.has(p.alert_name_fr) && vues.add(p.alert_name_fr));
+    lignes.push(actives.length
+      ? 'Alertes d\'Environnement Canada en vigueur :\n' + actives.map((p) => `- ${p.alert_name_fr} : ${String(p.alert_text_fr || '').replace(/\s+/g, ' ').slice(0, 400)}`).join('\n')
+      : 'Alertes d\'Environnement Canada : aucune.');
+  }
+  return lignes.join('\n');
+}
+
+const FLUX_NOUVELLES = [['Canada et Québec', 'https://ici.radio-canada.ca/rss/4159', 6], ['Monde', 'https://ici.radio-canada.ca/rss/96', 5]];
+function texteXml(t) {
+  return t.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;|&#160;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#0?39;|&apos;/g, '\'')
+    .replace(/&#(\d+);/g, (x, n) => String.fromCharCode(Number(n))).replace(/&amp;/g, '&')
+    .replace(/\s+/g, ' ').trim();
+}
+async function chargerNouvelles() {
+  const sections = await Promise.all(FLUX_NOUVELLES.map(async ([titre, url, n]) => {
+    const r = await fetch(url, { headers: POUR_LES_SITES, signal: AbortSignal.timeout(8000) });
+    if (!r.ok) throw new Error(`${r.status} sur ${url}`);
+    const items = [...(await r.text()).matchAll(/<item>([\s\S]*?)<\/item>/g)].slice(0, n).map((m) => {
+      const champ = (nom) => texteXml((m[1].match(new RegExp(`<${nom}>([\\s\\S]*?)</${nom}>`)) || [])[1] || '');
+      const resume = champ('description').slice(0, 220);
+      return `- ${champ('title')}${resume ? ' : ' + resume : ''}`;
+    });
+    if (!items.length) throw new Error('aucune nouvelle dans ' + url);
+    return `${titre} :\n${items.join('\n')}`;
+  }));
+  return `Nouvelles de Radio-Canada (mises à jour à ${heureCourte()}) :\n${sections.join('\n')}`;
+}
+
+const CHARGEURS_INFOS = { meteo: chargerMeteo, nouvelles: chargerNouvelles };
+const infoAJour = (quoi, cfg) => infos[quoi] && Date.now() - infos[quoi].quand < FRAICHEUR_INFOS && (quoi !== 'meteo' || infos.meteo.ville === villeMeteo(cfg));
+function rafraichirInfo(quoi, cfg) {
+  if (!infos.enCours[quoi]) {
+    infos.enCours[quoi] = CHARGEURS_INFOS[quoi](cfg)
+      .then((texte) => { infos[quoi] = { texte, quand: Date.now(), ville: villeMeteo(cfg) }; })
+      .catch((e) => console.log(`[${quoi}] pas mise à jour :`, e.message))
+      .finally(() => { infos.enCours[quoi] = null; });
+  }
+  return infos.enCours[quoi];
+}
+// Pendant qu'il parle, on met la météo et les nouvelles à jour : elles sont prêtes quand sa question arrive
+function prechargerInfos(cfg) {
+  for (const quoi of Object.keys(CHARGEURS_INFOS)) if (!infoAJour(quoi, cfg)) rafraichirInfo(quoi, cfg);
+}
+// Ce qu'on donne aux cerveaux quand il parle de météo ou de nouvelles ('' sinon, ou si on n'a rien)
+async function infosPour(t, cfg) {
+  const voulues = [MOTS_METEO.test(t) && 'meteo', MOTS_NOUVELLES.test(t) && 'nouvelles'].filter(Boolean);
+  // Pas à jour : on attend la mise à jour, mais jamais plus de 3 secondes (sinon on prend ce qu'on a)
+  await Promise.all(voulues.filter((q) => !infoAJour(q, cfg))
+    .map((q) => Promise.race([rafraichirInfo(q, cfg), new Promise((r) => setTimeout(r, 3000))])));
+  return voulues.map((q) => infos[q] && infos[q].texte).filter(Boolean).join('\n');
 }
 
 // Recherche YouTube directe (sans clé ni modèle) : les premières vidéos trouvées
@@ -343,7 +832,8 @@ function ouvrirNavigateur(url) {
 }
 
 // Les modèles demandent des actions avec des marques : [MUSIQUE: ...] [VIDEO: ...] [LECTEUR: ...]
-// [MINUTEUR: ...] [RAPPEL: ...] [RETENIR: ...] [OUBLIER: ...]. Elles sont retirées de ce qui est dit et envoyées à la page.
+// [MINUTEUR: ...] [RAPPEL: ...] [RETENIR: ...] [OUBLIER: ...] [CALENDRIER: ...] [SON: ...] [OUVRIR: ...] [FERMER: ...].
+// Elles sont retirées de ce qui est dit, puis faites ici ou envoyées à la page.
 class FiltreActions {
   constructor(sortie, finSortie, surAction) {
     this.sortie = sortie; this.finSortie = finSortie; this.surAction = surAction;
@@ -363,7 +853,7 @@ class FiltreActions {
       const marque = this.tampon.slice(0, j + 1);
       this.tampon = this.tampon.slice(j + 1);
       if (/^\[\s*GROS\s*\]$/i.test(marque)) continue; // passage au gros cerveau : jamais lu à voix haute
-      const m = marque.match(/^\[\s*(MUSIQUE|VID[EÉ]O|LECTEUR|MINUTEUR|RAPPEL|ANNULER|RETENIR|OUBLIER)\s*:\s*([^\]]*)\]$/i);
+      const m = marque.match(/^\[\s*(MUSIQUE|VID[EÉ]O|LECTEUR|MINUTEUR|RAPPEL|ANNULER|RETENIR|OUBLIER|CALENDRIER|SON|OUVRIR|FERMER)\s*:\s*([^\]]*)\]$/i);
       if (m) {
         const p = this.surAction(m[1].toUpperCase().replace('É', 'E'), m[2].trim());
         if (p) this.promesses.push(p);
@@ -373,6 +863,58 @@ class FiltreActions {
   finir() { if (this.tampon) this.sortie(this.tampon); this.tampon = ''; this.finSortie(); }
   vider() { this.tampon = ''; }
   attendre() { return Promise.all(this.promesses); }
+}
+
+// « 3 h 30 » dans un garage, c'est l'après-midi (sauf s'il dit « du matin » ou « la nuit »)
+function heureDuJour(heures, minutes, texteLui) {
+  let h = parseInt(heures, 10);
+  const lui = texteLui.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+  if (h >= 1 && h <= 6 && !/\b(matin|nuit|am)\b/.test(lui)) h += 12;
+  return `${deuxChiffres(h)}:${minutes || '00'}`;
+}
+
+// [CALENDRIER: ajouter | 2026-12-10 14:00-15:00 | Dentiste | chaque semaine]
+// [CALENDRIER: changer | id | 2026-12-11 10:00 | Dentiste]   [CALENDRIER: enlever | id]   [CALENDRIER: montrer | mois]
+function actionCalendrier(contenu, emettre, texteLui) {
+  const parties = contenu.split('|').map((x) => x.trim());
+  const verbe = parties[0].toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+  const montrer = (date = '', id = '', vue = '') => emettre({ type: 'action', genre: 'calendrier', vue, date, id });
+
+  if (/^(montre|affiche|ouvre|voir)/.test(verbe)) {
+    const cible = parties[1] || '';
+    montrer(dateValide(cible) ? cible : '', '', /mois/i.test(cible) ? 'mois' : dateValide(cible) || /semaine|venir/i.test(cible) ? 'liste' : '');
+    return null;
+  }
+  if (/^(enleve|efface|supprime|annule|retire)/.test(verbe)) {
+    if (!modeExamen && !enleverEvenement(parties[1])) console.log('[calendrier] rien à enlever :', parties[1]);
+    montrer();
+    return null;
+  }
+  // « 2026-12-10 », « 2026-12-10 14:00 », « 2026-12-10 2h-3h30 »
+  const lireQuand = (q) => {
+    const m = /^(\d{4}-\d{2}-\d{2})(?:\s+(\d{1,2})\s*[:h]\s*(\d{2})?(?:\s*(?:-|à|a)\s*(\d{1,2})\s*[:h]\s*(\d{2})?)?)?$/.exec(q || '');
+    if (!m) return null;
+    return { date: m[1], heure: m[2] ? heureDuJour(m[2], m[3], texteLui) : '', fin: m[4] ? heureDuJour(m[4], m[5], texteLui) : '' };
+  };
+  const lireRepete = (t) => {
+    const n = String(t || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+    return /semaine|hebdo/.test(n) ? 'semaine' : /mois|mensuel/.test(n) ? 'mois' : /an\b|annee|anniversaire|fete/.test(n) ? 'annee' : '';
+  };
+
+  const changer = /^(change|modifie|deplace|corrige|bouge)/.test(verbe);
+  const debut = changer ? 2 : /^\d{4}-/.test(verbe) ? 0 : 1; // sans verbe, une date au début veut dire « ajouter »
+  const quand = lireQuand(parties[debut]);
+  const titre = parties[debut + 1] || '';
+  if (!quand || !titre) { console.log('[calendrier] marque incomprise :', contenu.slice(0, 120)); return null; }
+  const donnees = { ...quand, titre };
+  // En corrigeant sans redire « chaque année », une fête reste une fête
+  if (parties.length > debut + 2 || !changer) donnees.repete = lireRepete(parties[debut + 2]);
+  let ev = null;
+  if (modeExamen) ev = { id: 'examen', ...donnees };
+  else ev = changer ? changerEvenement(parties[1], donnees) : ajouterEvenement(donnees);
+  if (!ev) { console.log('[calendrier] pas enregistré :', contenu.slice(0, 120)); return null; }
+  emettre({ type: 'action', genre: 'calendrier', vue: 'liste', date: ev.date, id: ev.id, titre: ev.titre, heure: ev.heure });
+  return null;
 }
 
 function actionDepuisMarque(genre, contenu, emettre, texteLui = '') {
@@ -388,7 +930,8 @@ function actionDepuisMarque(genre, contenu, emettre, texteLui = '') {
   }
   if (genre === 'LECTEUR') {
     const c = /stop|arret|ferme|coupe/.test(normal) ? 'stop' : /pause/.test(normal) ? 'pause'
-      : /repr|repar|play|continu/.test(normal) ? 'reprendre' : /plus fort|monte/.test(normal) ? 'plus fort'
+      : /repr|repar|play|continu/.test(normal) ? 'reprendre' : /suiv|prochain|next/.test(normal) ? 'suivante'
+      : /preced|avant/.test(normal) ? 'precedente' : /plus fort|monte/.test(normal) ? 'plus fort'
       : /moins fort|baisse/.test(normal) ? 'moins fort' : null;
     if (c) emettre({ type: 'action', genre: 'lecteur', commande: c });
     return null;
@@ -409,13 +952,25 @@ function actionDepuisMarque(genre, contenu, emettre, texteLui = '') {
     const [quand, ...reste] = contenu.split('|');
     const q = quand.trim().match(/^(?:(\d{4}-\d{2}-\d{2})\s+)?(\d{1,2})\s*[:h]\s*(\d{2})?$/);
     if (!q) return null;
-    let h = parseInt(q[2], 10);
-    // « 3 h 30 » dans un garage, c'est l'après-midi (sauf s'il dit « du matin » ou « la nuit »)
-    const lui = texteLui.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-    if (h >= 1 && h <= 6 && !/\b(matin|nuit|am)\b/.test(lui)) h += 12;
-    emettre({ type: 'action', genre: 'rappel', date: q[1] || '', heure: `${String(h).padStart(2, '0')}:${q[3] || '00'}`,
+    emettre({ type: 'action', genre: 'rappel', date: q[1] || '', heure: heureDuJour(q[2], q[3], texteLui),
       texte: reste.join('|').trim() });
     return null;
+  }
+  if (genre === 'CALENDRIER') return actionCalendrier(contenu, emettre, texteLui);
+  // L'ordi : Claude a déjà dit sa phrase ; on montre le résultat, ou on dit ce qui n'a pas marché
+  if (genre === 'SON') {
+    const c = normal.replace(/pour ?cent|%|\s/g, '');
+    const commande = /^[+-]?\d{1,3}$/.test(c) ? c : /coupe|muet|sourdine/.test(c) ? 'coupe' : /remet|rallume|ouvre/.test(c) ? 'remets'
+      : /monte|plus/.test(c) ? '+10' : /baisse|moins/.test(c) ? '-10' : null;
+    if (!commande) return null;
+    return reglerSon(commande).then((r) => emettre(r.affiche ? { type: 'action', genre: 'ordi', texte: r.affiche } : { type: 'phrase', texte: r.texte }));
+  }
+  if (genre === 'OUVRIR' && contenu) {
+    return ouvrirSurOrdi(contenu).then((c) => { if (!c) emettre({ type: 'phrase', texte: `Je trouve pas ${contenu} sur l'ordi.` }); });
+  }
+  if (genre === 'FERMER') {
+    const cible = cibleDe(normal.replace(/[^a-z0-9]+/g, ' '));
+    return fermerSurOrdi(cible).then((r) => { if (!/fermé/.test(r.texte)) emettre({ type: 'phrase', texte: r.texte }); });
   }
   // « Retiens que… » : écrit tout de suite dans la mémoire. « Oublie ça » : effacé partout, tout de suite.
   if (genre === 'RETENIR' && contenu) {
@@ -463,6 +1018,7 @@ class ClaudeChaud {
         '\n\nCE QUE TU SAIS DÉJÀ (ta mémoire des conversations passées — utilise-la, sans la réciter) :\n' + lireMemoire(), 'utf8');
     } catch {}
     if (this.avecEffort) args.push('--effort', 'low');
+    this.calendrierVu = ''; // un nouveau processus n'a encore rien vu
     this.arretVoulu = false;
     this.debut = Date.now();
     let p;
@@ -550,8 +1106,8 @@ const rapide = new ClaudeChaud();
 // =====================================================================
 // Gros modèle : Claude (Sonnet) ou ChatGPT (Codex), lancé à la demande
 // =====================================================================
-function promptComplet(texte, cfg) {
-  const l = [contexteMaintenant(cfg), etatMinuteurs(), `Tu parles à ${cfg.nom || 'la personne du garage'}, dans son garage. Ne dis jamais son nom.`,
+function promptComplet(texte, cfg, infosDuMoment = '') {
+  const l = [contexteMaintenant(cfg), etatMinuteurs(), etatCalendrier(), infosDuMoment, `Tu parles à ${cfg.nom || 'la personne du garage'}, dans son garage. Ne dis jamais son nom.`,
     'Dossiers externes que tu peux consulter (lecture seulement) :',
     cfg.dossiers.length ? cfg.dossiers.map((d) => `- ${d}`).join('\n') : '- (aucun)',
     'Tes documents sont dans ./documents, le canvas dans ./ecran, tes fiches par projet ou sujet dans ./souvenirs, les anciennes conversations complètes dans ./conversations (voir AGENTS.md).',
@@ -645,7 +1201,7 @@ async function grosClaude(texte, demande, surTexte, surOutil = () => {}) {
       }
     }
   };
-  const r = await lancer('claude', args, promptComplet(texte, cfg), demande, lire);
+  const r = await lancer('claude', args, promptComplet(texte, cfg, demande.infos), demande, lire);
   if (r.absent) { claudeDispo = false; return { ok: false, erreur: 'claude-absent' }; }
   if (demande.annulee) return { ok: false, erreur: 'annulee' };
   const reponse = (resultat || texteTour || '').trim();
@@ -1110,6 +1666,7 @@ function consigneGardien({ echanges, fichier, oublis, exclure }, cfg) {
     '',
     'CE QUI N\'EST PAS IMPORTANT (ne pas l\'écrire)',
     '- la jasette (« ça va ? », salutations, merci) et les questions d\'une fois sans suite (météo du jour, petit calcul, définition d\'un mot) ;',
+    '- les rendez-vous et les dates à venir : ils sont dans son calendrier (calendrier.json), n\'y touche pas et ne les recopie pas ;',
     '- les erreurs de transcription du micro, les phrases sans queue ni tête, ce que des gens se disent entre eux dans la pièce ;',
     '- les suppositions : écris seulement ce qu\'il a dit ou fait, jamais ce que tu devines de lui.',
     '',
@@ -1210,28 +1767,36 @@ async function traiterDemande(texte, demande, emettre) {
   const cfg = lireConfig();
   const debut = Date.now();
   const duree = () => ((Date.now() - debut) / 1000).toFixed(1);
-  const phrases = new Decoupeur((p) => emettre({ type: 'phrase', texte: p }));
+  let phraseDite = false;
+  const phrases = new Decoupeur((p) => { phraseDite = true; emettre({ type: 'phrase', texte: p }); });
+  // Une réponse faite seulement d'une marque (ex. [CALENDRIER: …]) : il dit au moins que c'est fait
+  const direAuMoinsFait = () => { if (!phraseDite) emettre({ type: 'phrase', texte: 'C\'est fait.' }); };
   const decoupe = new FiltreActions((t) => phrases.ajouter(t), () => phrases.finir(),
     (genre, contenu) => actionDepuisMarque(genre, contenu, emettre, texte));
 
-  // ---- 0. Ce qui demande clairement le gros modèle (canvas, fichiers, Internet) y va directement ----
-  const motsGros = /\b(canvas|ecran|montre|montrer|affiche|afficher|dessine|dessiner|diagramme|plan|plans|schema|croquis|tableau|3d|modele|note|notes|prends en note|ecris|ecrire|ajoute|ajouter|enleve|modifie|change le|mets|sauvegarde|enregistre|garde|fichier|document|cherche|chercher|recherche|internet|google|en ligne|prix|meteo|temperature|nouvelles|actualite|actualites|news|quoi de neuf|ouvre|ouvrir)\b/;
-  // Musique, vidéos, minuteurs, rappels : pas besoin d'Internet pour le modèle (Jarvis s'en occupe)
-  const motsActions = /\b(youtube|musique|chanson|chansons|toune|tounes|video|videos|minuteur|minuterie|chrono|timer|rappelle|rappel|alarme)\b/;
-  const motsInternet = /\b(cherche|chercher|recherche|internet|google|en ligne|prix|meteo|temperature|nouvelles|actualite|actualites|news|quoi de neuf)\b/;
   const texteNormal = texte.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ');
-  const internet = motsInternet.test(texteNormal);
-  const directGros = (motsGros.test(texteNormal) && (internet || !motsActions.test(texteNormal))) ||
-    (internet && motsActions.test(texteNormal));
 
-  // ---- 0b. Heure, date, minuteur, pause de la musique : réponse instantanée ----
-  const locale = reponseLocale(texteNormal, cfg);
+  // ---- 0. Heure, date, minuteur, musique, son de l'ordi, ouvrir et fermer : réponse instantanée ----
+  const locale = reponseLocale(texteNormal, cfg) || await reponseOrdi(texteNormal);
   if (locale) {
     for (const a of locale.actions || []) emettre({ type: 'action', ...a });
     if (locale.texte) emettre({ type: 'phrase', texte: locale.texte });
     noterEchange(texte, locale.texte || '(fait)');
     return emettre({ type: 'fin', ok: true, cerveau: 'local', mode: 'rapide', duree: duree(), affichage: lireAffichage() });
   }
+
+  // ---- 0b. Ce qui demande clairement le gros modèle (canvas, fichiers, Internet) y va directement ----
+  // La météo et les nouvelles sont prêtes d'avance : le cerveau rapide y répond. Sans elles (pas d'Internet
+  // au moment de les chercher), le gros cerveau cherche lui-même.
+  demande.infos = await infosPour(texteNormal, cfg);
+  const sansInfos = !demande.infos && (MOTS_METEO.test(texteNormal) || MOTS_NOUVELLES.test(texteNormal));
+  const motsGros = /\b(canvas|ecran|montre|montrer|affiche|afficher|dessine|dessiner|diagramme|plan|plans|schema|croquis|tableau|3d|modele|note|notes|prends en note|ecris|ecrire|ajoute|ajouter|enleve|modifie|change le|mets|sauvegarde|enregistre|garde|fichier|document|cherche|chercher|recherche|internet|google|en ligne|prix|ouvre|ouvrir)\b/;
+  // Musique, vidéos, minuteurs, rappels : pas besoin d'Internet pour le modèle (Jarvis s'en occupe)
+  const motsActions = /\b(youtube|musique|chanson|chansons|toune|tounes|video|videos|minuteur|minuterie|chrono|timer|rappelle|rappel|alarme|calendrier|agenda|rendez vous|rdv)\b/;
+  const motsInternet = /\b(cherche|chercher|recherche|internet|google|en ligne|prix)\b/;
+  const internet = motsInternet.test(texteNormal) || sansInfos;
+  const directGros = ((motsGros.test(texteNormal) || sansInfos) && (internet || !motsActions.test(texteNormal))) ||
+    (internet && motsActions.test(texteNormal));
 
   // ---- 1. Cerveau rapide ----
   const rapidePermis = cfg.modeVitesse !== 'complet' && cfg.cerveau !== 'chatgpt' &&
@@ -1250,7 +1815,11 @@ async function traiterDemande(texte, demande, emettre) {
       aSynchroniser = [];
     }
     const em = etatMinuteurs();
-    contenu += `(${contexteMaintenant(cfg)})\n${em ? em + '\n' : ''}${cfg.nom || 'Il'} dit (transcrit par micro, peut contenir des erreurs) : ${texte}`;
+    // Le calendrier est redonné seulement quand il a changé : le cerveau rapide garde la conversation en tête
+    const cal = etatCalendrier();
+    const calNouveau = cal !== rapide.calendrierVu ? cal + '\n' : '';
+    rapide.calendrierVu = cal;
+    contenu += `(${contexteMaintenant(cfg)})\n${em ? em + '\n' : ''}${calNouveau}${demande.infos ? demande.infos + '\n' : ''}${cfg.nom || 'Il'} dit (transcrit par micro, peut contenir des erreurs) : ${texte}`;
 
     let decision = '?', tampon = '';
     const surTexte = (t) => {
@@ -1289,6 +1858,7 @@ async function traiterDemande(texte, demande, emettre) {
       if (decision === 'direct' && cfg.modeVitesse !== 'complet') {
         decoupe.finir();
         await decoupe.attendre();
+        direAuMoinsFait();
         noterEchange(texte, r.texte);
         console.log(`[rapide] ${duree()}s`);
         return emettre({ type: 'fin', ok: true, cerveau: 'claude', mode: 'rapide', duree: duree(), affichage: lireAffichage() });
@@ -1368,6 +1938,7 @@ async function traiterDemande(texte, demande, emettre) {
     if (r.ok) {
       decoupe.finir();
       await decoupe.attendre();
+      direAuMoinsFait();
       noterEchange(texte, r.texte);
       aSynchroniser.push({ lui: texte, bob: r.texte });
       console.log(`[${petit ? 'petit' : 'gros'} ${c}] ${duree()}s`);
@@ -1773,6 +2344,21 @@ const serveur = http.createServer(async (req, res) => {
       return envoyerJSON(res, 200, { ok: true });
     }
 
+    // Le lecteur de Jarvis ne joue pas : « pause », « suivante », « plus fort » vont à Spotify ou au lecteur qui joue
+    if (p === '/api/ordi/musique' && req.method === 'POST') {
+      const { commande } = await lireCorps(req);
+      if (commande === 'plus fort' || commande === 'moins fort') {
+        const r = await reglerSon(commande === 'plus fort' ? '+10' : '-10');
+        return envoyerJSON(res, 200, { ok: !!r.affiche, fait: !!r.affiche, affiche: r.affiche || '' });
+      }
+      const action = { pause: 'pause', stop: 'pause', reprendre: 'lecture', suivante: 'suivante', precedente: 'precedente' }[commande];
+      if (!action) return envoyerJSON(res, 400, { ok: false, erreur: 'commande inconnue' });
+      const r = await ordi('musique', action);
+      if (!r.ok) console.log('[ordi] musique :', r.erreur);
+      journal('ordi.musique', { commande, fait: r.fait, lecteurs: r.lecteurs });
+      return envoyerJSON(res, 200, { ok: !!r.ok, fait: !!r.fait });
+    }
+
     if (p === '/api/annuler' && req.method === 'POST') {
       if (demandeCourante) demandeCourante.annuler();
       return envoyerJSON(res, 200, { ok: true });
@@ -1780,6 +2366,7 @@ const serveur = http.createServer(async (req, res) => {
 
     if (p === '/api/transcrire' && req.method === 'POST') {
       const partiel = url.searchParams.get('partiel') === '1'; // aperçu pendant qu'il parle (Whisper en continu)
+      prechargerInfos(lireConfig());
       const audio = await lireBinaire(req);
       const debut = Date.now();
       const r = await transcrire(audio);
@@ -1838,6 +2425,28 @@ const serveur = http.createServer(async (req, res) => {
       } catch { return envoyerJSON(res, 404, { ok: false }); }
     }
 
+    if (p === '/api/calendrier' && req.method === 'GET') {
+      const du = url.searchParams.get('du');
+      const au = url.searchParams.get('au');
+      if (!dateValide(du) || !dateValide(au) || au < du || new Date(au) - new Date(du) > 400 * 864e5) {
+        return envoyerJSON(res, 400, { ok: false, erreur: 'dates' });
+      }
+      return envoyerJSON(res, 200, { ok: true, version: versionCalendrier(), evenements: occurrences(du, au) });
+    }
+    if (p === '/api/calendrier/ajouter' && req.method === 'POST') {
+      const ev = ajouterEvenement(await lireCorps(req));
+      return ev ? envoyerJSON(res, 200, { ok: true, evenement: ev }) : envoyerJSON(res, 400, { ok: false, erreur: 'invalide' });
+    }
+    if (p === '/api/calendrier/changer' && req.method === 'POST') {
+      const corps = await lireCorps(req);
+      const ev = changerEvenement(String(corps.id || ''), corps);
+      return ev ? envoyerJSON(res, 200, { ok: true, evenement: ev }) : envoyerJSON(res, 400, { ok: false, erreur: 'invalide' });
+    }
+    if (p === '/api/calendrier/enlever' && req.method === 'POST') {
+      const { id } = await lireCorps(req);
+      return enleverEvenement(String(id || '')) ? envoyerJSON(res, 200, { ok: true }) : envoyerJSON(res, 404, { ok: false, erreur: 'introuvable' });
+    }
+
     if (p === '/api/ecran' && req.method === 'GET') return envoyerJSON(res, 200, lireAffichage());
     if (p === '/api/ecran/fermer' && req.method === 'POST') { viderAffichage(); return envoyerJSON(res, 200, { ok: true }); }
 
@@ -1890,6 +2499,9 @@ serveur.listen(PORT, '127.0.0.1', async () => {
   rangerConversationInterrompue();
   demarrerTTS();
   demarrerSTT();
+  // Prêts d'avance : la liste des programmes (« ouvre Spotify ») et la météo et les nouvelles
+  if (IS_WIN) listeApplis();
+  prechargerInfos(cfg);
   console.log('');
   // Windows : icônes JARVIS (Bureau, menu Démarrer, démarrage de l'ordi) à jour pour cette version
   if (IS_WIN) {

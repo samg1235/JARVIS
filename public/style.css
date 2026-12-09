@@ -56,6 +56,11 @@ body {
 .salut-titre #nom { background: linear-gradient(90deg, #8fb0ff, #6a7dff 60%, #9b7bff);
   -webkit-background-clip: text; background-clip: text; color: transparent; }
 .salut-date { margin-top: 6px; color: var(--texte-doux); font-size: 18px; text-transform: capitalize; }
+.salut-prochain { display: flex; align-items: center; gap: 10px; margin-top: 10px; padding: 0; border: 0; background: none;
+  color: var(--texte); font: 500 18px var(--police); cursor: pointer; text-align: left; }
+.salut-prochain::before { content: ''; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 12px var(--cyan); }
+.salut-prochain:hover { color: #fff; }
+.salut-prochain[hidden] { display: none; }
 .entete-droite { display: flex; align-items: center; gap: 18px; }
 .horloge { font-size: 28px; font-weight: 500; color: var(--texte-doux); font-variant-numeric: tabular-nums; }
 
