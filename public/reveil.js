@@ -22,15 +22,20 @@
     }
 
     async reinitialiser() {
+      // Empreintes de départ : celles d'un silence (la référence part de 10 s de silence)
+      const silence = await this.melDe(new Int16Array(16000));
+      this.empreinteSilence = await this.empreinte(silence.slice(0, 76));
+      this.recommencer();
+    }
+
+    // Oublie ce qu'il a entendu. Sinon, en revenant en veille, il garde la fin du « Hey Jarvis » d'avant
+    // et se réveille tout seul dès le premier bloc.
+    recommencer() {
       this.brut = new Int16Array(0);
       this.melBuf = [];
       for (let i = 0; i < 76; i++) this.melBuf.push(new Float32Array(32).fill(1));
-      // Empreintes de départ : celles d'un silence (la référence part de 10 s de silence)
-      const silence = await this.melDe(new Int16Array(16000));
-      const fenetre = silence.slice(0, 76);
-      const e = await this.empreinte(fenetre);
       this.empreintes = [];
-      for (let i = 0; i < 16; i++) this.empreintes.push(e);
+      for (let i = 0; i < 16; i++) this.empreintes.push(this.empreinteSilence);
       this.nbPredictions = 0;
     }
 

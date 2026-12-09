@@ -161,6 +161,10 @@ const TESTS = [
   { cat: 'Vidéo', musique: 'Changer les plaquettes de frein avant', etapes: ['Ralentis la vidéo.'], verif: ([r]) => r.actions.some((a) => a.genre === 'lecteur' && a.commande === 'plus lent') ? '' : 'pas ralentie' },
   { cat: 'Vidéo', musique: 'Changer les plaquettes de frein avant', etapes: ['Mets-la en plein écran.'], verif: ([r]) => r.actions.some((a) => a.commande === 'plein ecran' || a.action === 'plein ecran') ? '' : 'pas en plein écran' },
   { cat: 'Vidéo', musique: 'Changer les plaquettes de frein avant', etapes: ['Vidéo suivante.'], verif: ([r]) => r.actions.some((a) => a.genre === 'lecteur' && a.commande === 'suivante') ? '' : 'pas passée à la suivante' },
+  { cat: 'Vidéo', musique: 'Comment installer ses pneus d\'hiver soi-même', etapes: ['Mets-la à 5 minutes.'], verif: ([r]) => r.actions.some((a) => a.genre === 'lecteur' && a.commande === 'aller 300') && r.secondes < 1 ? '' : 'pas allée à 5 minutes tout de suite' },
+  { cat: 'Vidéo', musique: 'Comment installer ses pneus d\'hiver soi-même', etapes: ['Peux-tu avancer de 30 secondes ?'], verif: ([r]) => r.actions.some((a) => a.genre === 'lecteur' && a.commande === 'avancer 30') ? '' : 'pas avancée de 30 secondes' },
+  { cat: 'Vidéo', musique: 'Comment installer ses pneus d\'hiver soi-même', etapes: ['Ramène la vidéo à deux minutes, j\'ai manqué un bout.'], verif: ([r]) => r.actions.some((a) => a.genre === 'lecteur' && a.commande === 'aller 120') ? '' : 'pas ramenée à 2 minutes' },
+  { cat: 'Vidéo', etapes: ['Ouvre un tutoriel pour poser des pneus d\'hiver pis mets-le à 5 minutes.'], verif: ([r]) => r.actions.some((a) => a.genre === 'youtube' && a.mode === 'grand' && a.debut === 300) ? '' : 'la vidéo ne commence pas à 5 minutes' },
 
   // Sa voix réglée à la voix (l'examen ne change pas les vrais réglages)
   { cat: 'Voix', etapes: ['Parle moins vite.'], verif: ([r]) => r.actions.some((a) => a.genre === 'reglages' && a.reglages.vitesseVoix < 1.1) ? '' : 'vitesse pas baissée' },

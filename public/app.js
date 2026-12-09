@@ -104,7 +104,8 @@ function ressemblance(a, b) {
 // Cherche la phrase de réveil dans le texte (tolère les petites erreurs de transcription).
 // Retourne null si absente, sinon le texte SANS la phrase : ce qui suit, et aussi ce qui la précède,
 // car on dit souvent le nom à la fin (« Ça va, Jarvis ? », « Quelle heure il est, Jarvis ? »).
-function trouverPhrase(texte, phrase, seuil = 0.72) {
+// avantMax : au-delà de ce nombre de mots, ce qui vient avant la phrase est oublié
+function trouverPhrase(texte, phrase, seuil = 0.72, avantMax = Infinity) {
   // chaque mot normalisé garde l'index du mot original d'où il vient
   const originaux = (texte || '').trim().split(/\s+/).filter(Boolean);
   const mots = [];
@@ -130,16 +131,20 @@ function trouverPhrase(texte, phrase, seuil = 0.72) {
   }
   if (meilleur.score < seuil) return null;
   // texte original autour de la phrase (avec ponctuation et accents)
-  const avant = originaux.slice(0, mots[meilleur.debut].idx).join(' ').replace(/[,;:\s]+$/, '');
+  const avantMots = originaux.slice(0, mots[meilleur.debut].idx);
+  const avant = avantMots.length > avantMax ? '' : avantMots.join(' ').replace(/[,;:\s]+$/, '');
   const apres = originaux.slice(mots[meilleur.fin - 1].idx + 1).join(' ');
   return (avant + ' ' + apres).replace(/^[,.!?;:\s]+/, '').trim();
 }
 // « Hey Jarvis », « Hé Jarvis », ou juste « Jarvis » (tolère « jarvisse », « djarvis »…). null si absent, sinon la suite.
 const MOTS_APPEL = new Set(['hey', 'he', 'eh', 'hi', 'hello', 'ok', 'okay', 'allo', 'bonjour', 'bonsoir', 'salut', 'yo',
   'bon', 'ben', 'bien', 'la', 'dis', 'coudonc', 'alors', 'pis', 'euh', 'heu', 'hum']);
-function trouverReveil(texte) {
-  let r = trouverPhrase(texte, cfg.phraseReveil);
-  if (r === null) r = trouverPhrase(texte, 'jarvis', 0.78);
+// enVeille : ce qui précède le nom est souvent la vidéo ou une jasette dans la pièce. On garde « Ferme la musique, Jarvis »,
+// pas « C'est cool là, si tu étais capable dans l'agenda, Hey Jarvis ».
+function trouverReveil(texte, enVeille = false) {
+  const avantMax = enVeille ? 4 : Infinity;
+  let r = trouverPhrase(texte, cfg.phraseReveil, 0.72, avantMax);
+  if (r === null) r = trouverPhrase(texte, 'jarvis', 0.78, avantMax);
   if (r === null) return null;
   // « Allô Jarvis », « Ok là Jarvis » : juste un appel, pas une question
   return normaliser(r).split(' ').filter(Boolean).every((m) => MOTS_APPEL.has(m)) ? '' : r;
@@ -651,7 +656,9 @@ function ecouteSelonEtat() {
 // ---------------------------------------------------------------
 // « Hey Jarvis » : détecteur de mot de réveil sur l'ordinateur (openWakeWord, voir reveil.js)
 // ---------------------------------------------------------------
-const reveil = { actif: false, chargement: null, detecteur: null, ctx: null, noeud: null, file: [], occupe: false, dernier: 0, tampon: [] };
+// generation : change chaque fois qu'il se remet à attendre « Hey Jarvis » (un calcul d'avant ne compte plus)
+const reveil = { actif: false, chargement: null, detecteur: null, ctx: null, noeud: null, file: [], occupe: false, dernier: 0, tampon: [],
+  ecoutait: false, generation: 0 };
 async function chargerReveil() {
   if (reveil.chargement) return reveil.chargement;
   reveil.chargement = (async () => {
@@ -696,7 +703,9 @@ async function traiterFileReveil() {
   reveil.occupe = true;
   try {
     while (reveil.file.length) {
+      const generation = reveil.generation;
       const score = await reveil.detecteur.bloc(reveil.file.shift());
+      if (generation !== reveil.generation) continue; // un bloc d'avant la remise à neuf
       const musique = musiqueActive();
       // Musique : un « Hey Jar… » probable baisse le son 3 s, pour que la suite s'entende mieux
       if (musique && score >= 0.12) reveil.baisseJusqua = performance.now() + 3000;
@@ -715,6 +724,9 @@ async function traiterFileReveil() {
 function majReveil() {
   if (!reveil.ctx) return;
   const ecoute = etat === 'veille' && cfg.reveilVocal && reveil.actif;
+  // Il se remet à attendre « Hey Jarvis » : il repart à neuf, sans les blocs entendus avant
+  if (ecoute && !reveil.ecoutait) { reveil.detecteur.recommencer(); reveil.file = []; reveil.tampon = []; reveil.generation++; }
+  reveil.ecoutait = ecoute;
   if (ecoute && reveil.ctx.state === 'suspended') reveil.ctx.resume().catch(() => {});
   if (!ecoute && reveil.ctx.state === 'running') reveil.ctx.suspend().catch(() => {});
 }
@@ -737,7 +749,7 @@ function traiterParole(final, interim) {
       return;
     }
     if (!final) return;
-    const reste = trouverReveil(final);
+    const reste = trouverReveil(final, true);
     reveilVisuel = false;
     if (reste === null) return;
     journal('reveil', { par: 'navigateur', texte: final });
@@ -945,14 +957,16 @@ function musiqueActive() { return !!(lecteur.yt && !$('lecteur').hidden); }
 function commandeMusiqueLocale(texte) {
   if (!musiqueActive()) return null;
   const t = normaliser(texte).replace(/\b(hey|he|eh|ok|jarvis|s il te plait|stp)\b/g, ' ').replace(/\s+/g, ' ').trim();
-  if (!t || nbMots(t) > 7 || /\b(et|pis|puis|apres|ensuite)\b/.test(t)) return null; // une 2e demande : Claude s'en occupe
+  if (!t) return null;
+  // « Change de toune », « avance à 5 minutes et 30 secondes » (commandes-musique.js) : des phrases complètes, jamais deux demandes
+  const c = commandeDeLecteur(t);
+  if (c) return c;
+  if (nbMots(t) > 7 || /\b(et|pis|puis|apres|ensuite)\b/.test(t)) return null; // une 2e demande : Claude s'en occupe
   if (/\b(parle|parles|voix)\b/.test(t)) return null; // « parle plus fort » : sa voix, pas la musique
   // « Ferme Facebook » pendant la musique, c'est pour l'ordi : on arrête seulement si rien d'autre n'est nommé
   const autreChose = t.replace(/\b(arrete|arretes|stop|stoppe|ferme|fermes|coupe|coupes|eteins|enleve|ote|la|le|les|l|ca|ça|tout|musique|toune|chanson|video|youtube|son)\b/g, '').trim();
   if (/\b(arrete|arretes|stop|stoppe|ferme|fermes|coupe|coupes|eteins|enleve|ote)\b/.test(t) && !/\b(pas|minuteur|timer|rappel|alarme)\b/.test(t) && !autreChose) return 'arreter';
   if (/\b(pause|attends)\b/.test(t)) return 'pause';
-  const c = commandeDeLecteur(t); // « change de toune », « celle d'avant », « en aléatoire » (commandes-musique.js)
-  if (c) return c;
   if (/\b(reprends|continue|remets|repars|play)\b/.test(t)) return 'reprendre';
   if (/\b(plus fort|monte|augmente)\b/.test(t)) return 'plus fort';
   if (/\b(moins fort|baisse|diminue)\b/.test(t)) return 'moins fort';
@@ -1330,8 +1344,10 @@ let fermerApres = false;
 // historique : les tounes jouées, pour « celle d'avant ». tour : celles déjà jouées depuis le début du tour (aléatoire).
 // ratees : les vidéos que YouTube refuse de jouer dans Jarvis.
 // pauseParJarvis : la vidéo s'est mise en pause parce qu'on parle à Jarvis ; elle repart quand il a fini.
+// debut : où commencer la vidéo qui s'en vient (« … pis avance-la à 5 minutes ») ; enRoute : elle n'a pas encore commencé.
 const lecteur = { yt: null, pret: false, liste: [], i: 0, requete: '', volume: 70, applique: -1,
-  mode: 'mini', aleatoire: false, historique: [], tour: new Set(), ratees: new Set(), pauseParJarvis: false, pauseA: 0 };
+  mode: 'mini', aleatoire: false, historique: [], tour: new Set(), ratees: new Set(), pauseParJarvis: false, pauseA: 0,
+  debut: 0, enRoute: false };
 let promesseApiYT = null;
 function chargerApiYT() {
   if (window.YT && window.YT.Player) return Promise.resolve();
@@ -1360,6 +1376,12 @@ async function jouerYoutube(ev) {
   lecteur.historique = []; lecteur.tour = new Set(); lecteur.ratees = new Set(); lecteur.pauseParJarvis = false;
   lecteur.i = lecteur.aleatoire ? Math.floor(Math.random() * lecteur.liste.length) : 0;
   if (!lecteur.liste.length) return ouvrirSurYoutube(lecteur.requete);
+  lecteur.debut = Number(ev.debut) || 0;
+  lecteur.enRoute = true;
+  if (lecteur.debut) { // « mets-la à 5 minutes » : une vidéo qui se rend là
+    const assezLongue = lecteur.liste.findIndex((v) => !v.duree || v.duree > lecteur.debut + 30);
+    if (assezLongue >= 0) lecteur.i = assezLongue;
+  }
   $('lecteur').classList.toggle('grand', lecteur.mode === 'grand');
   $('lecteurTitre').textContent = lecteur.requete;
   $('lecteur').hidden = false;
@@ -1384,22 +1406,32 @@ function allerA(i) {
   lecteur.i = i;
   chargerVideo();
 }
+// Où commencer la vidéo choisie : jamais après sa fin
+function debutDansLaVideo() {
+  const v = lecteur.liste[lecteur.i];
+  return v && v.duree ? Math.min(lecteur.debut, Math.max(0, v.duree - 5)) : lecteur.debut;
+}
 function chargerVideo() {
   const v = lecteur.liste[lecteur.i];
   $('lecteurTitre').textContent = v.titre || lecteur.requete;
   journal('youtube', { id: v.id, titre: v.titre, essai: lecteur.i });
-  if (lecteur.yt && lecteur.pret) { lecteur.yt.loadVideoById(v.id); return; }
+  if (lecteur.yt && lecteur.pret) { lecteur.yt.loadVideoById({ videoId: v.id, startSeconds: debutDansLaVideo() }); return; }
   if (!$('lecteurVideo')) { const d = document.createElement('div'); d.id = 'lecteurVideo'; $('lecteurCorps').appendChild(d); }
   lecteur.yt = new YT.Player('lecteurVideo', {
     videoId: v.id, width: '100%', height: '100%',
-    playerVars: { autoplay: 1, rel: 0, playsinline: 1, origin: location.origin },
+    playerVars: { autoplay: 1, rel: 0, playsinline: 1, origin: location.origin, start: Math.floor(debutDansLaVideo()) },
     events: {
-      onReady: (e) => { lecteur.pret = true; lecteur.applique = -1; ajusterVolumeLecteur(); e.target.playVideo(); },
+      onReady: (e) => {
+        lecteur.pret = true; lecteur.applique = -1; ajusterVolumeLecteur();
+        if (lecteur.debut) e.target.seekTo(debutDansLaVideo(), true); // demandé pendant que le lecteur se préparait
+        e.target.playVideo();
+      },
       // Vidéo qui refuse d'être jouée dans Jarvis : on passe à une autre
       onError: () => { lecteur.ratees.add(lecteur.i); allerA(indexSuivant()); },
       onStateChange: (e) => {
         $('btnLecteurPause').textContent = e.data === YT.PlayerState.PLAYING ? '⏸' : '▶';
         if (e.data === YT.PlayerState.PLAYING) {
+          lecteur.enRoute = false; lecteur.debut = 0; // la suivante commence au début
           if (lecteur.historique[lecteur.historique.length - 1] !== lecteur.i) lecteur.historique.push(lecteur.i);
           lecteur.tour.add(lecteur.i);
         }
@@ -1420,7 +1452,7 @@ function titreEnCours() {
 }
 function arreterLecteur() {
   try { if (lecteur.yt) lecteur.yt.destroy(); } catch {}
-  lecteur.yt = null; lecteur.pret = false; lecteur.pauseParJarvis = false;
+  lecteur.yt = null; lecteur.pret = false; lecteur.pauseParJarvis = false; lecteur.enRoute = false; lecteur.debut = 0;
   $('lecteur').hidden = true;
   $('lecteur').classList.remove('grand', 'plein');
   $('lecteurCorps').innerHTML = '<div id="lecteurVideo"></div>';
@@ -1450,8 +1482,16 @@ function ajusterVolumeLecteur() {
 }
 setInterval(ajusterVolumeLecteur, 300);
 const VITESSES_YT = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
-const POUR_UNE_VIDEO = /^(reculer|avancer|debut|plus lent|plus vite|vitesse normale|plein ecran|quitter plein ecran)/;
+const POUR_UNE_VIDEO = /^(reculer|avancer|aller|debut|plus lent|plus vite|vitesse normale|plein ecran|quitter plein ecran)/;
+const enMinutes = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 function commandeLecteur(c) {
+  // La vidéo qu'on vient de demander se prépare encore : elle commencera là
+  const saut = c.match(/^(?:aller|avancer) (\d+)$/);
+  if (saut && lecteur.enRoute) {
+    lecteur.debut = Number(saut[1]);
+    if (lecteur.yt && lecteur.pret) lecteur.yt.seekTo(debutDansLaVideo(), true);
+    return montrerEntendu(`⏩ À ${enMinutes(debutDansLaVideo())}`);
+  }
   if (!musiqueActive()) {
     if (c === 'plein ecran' && ecranVisible) return PARTIES_APP.canvas.agrandir(); // pas de vidéo : le canvas
     if (c === 'quitter plein ecran') return PARTIES_APP.canvas.reduire();
@@ -1470,7 +1510,15 @@ function commandeLecteur(c) {
     const ici = lecteur.yt.getCurrentTime() || 0;
     const ou = Math.max(0, ici + (deplacement[1] === 'reculer' ? -1 : 1) * Number(deplacement[2]));
     lecteur.yt.seekTo(ou, true);
-    return montrerEntendu(`${deplacement[1] === 'reculer' ? '⏪' : '⏩'} ${deplacement[2]} secondes`);
+    const n = Number(deplacement[2]);
+    return montrerEntendu(`${deplacement[1] === 'reculer' ? '⏪' : '⏩'} ${n < 60 ? `${n} secondes` : n % 60 ? enMinutes(n) : `${n / 60} minute${n > 60 ? 's' : ''}`}`);
+  }
+  const aller = c.match(/^aller (\d+)$/);
+  if (aller) { // « mets-la à 5 minutes » ; plus loin que la fin : juste avant la fin
+    const fin = lecteur.yt.getDuration() || 0;
+    const ou = fin ? Math.min(Number(aller[1]), Math.max(0, fin - 3)) : Number(aller[1]);
+    lecteur.yt.seekTo(ou, true);
+    return montrerEntendu(`⏩ À ${enMinutes(ou)}`);
   }
   if (c === 'debut') { lecteur.yt.seekTo(0, true); return montrerEntendu('⏮ Au début'); }
   if (c === 'plus lent' || c === 'plus vite' || c === 'vitesse normale') {

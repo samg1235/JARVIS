@@ -14,7 +14,7 @@ const WS = path.join(ROOT, 'bob');                 // dossier de travail de l'IA
 const ECRAN = path.join(WS, 'ecran');              // ce qui s'affiche à l'écran
 const DOCS = path.join(WS, 'documents');           // diagrammes et notes sauvegardés
 const INTERNE = path.join(WS, '.bob');             // fichiers internes
-const { commandeDeLecteur } = require(path.join(PUBLIC, 'commandes-musique.js')); // aussi utilisé par la page
+const { commandeDeLecteur, momentDit, debutDemande } = require(path.join(PUBLIC, 'commandes-musique.js')); // aussi utilisé par la page
 const { calculAtelier } = require('./calculs.js');
 const { commandeListe, creerListes, listeDite, enumerer, resumeListes, listeEnPage, cleListe } = require('./listes.js');
 const { commandeEcole, creerCarnet, resumeCarnet, carnetEnPage, jourEnMots, aLEcole, visitesEnMots, quandDansLaJournee, fois, cle: cleEcole } = require('./ecoles.js');
@@ -430,7 +430,8 @@ function dureeTexte(s) {
 // Les choses simples se font tout de suite, sans modèle (instantané)
 const POLI = String.raw`(?:(?:dis moi|peux tu me dire|tu peux me dire|sais tu|jarvis)\s+)?`;
 const FIN_POLI = String.raw`(?:\s+(?:s il te plait|s il vous plait|jarvis))?`;
-function reponseLocale(t, cfg) {
+// musique : ce qui joue dans le lecteur de Jarvis ('' : rien)
+function reponseLocale(t, cfg, musique = '') {
   t = t.trim();
   const m = maintenant(cfg);
   if (new RegExp(`^${POLI}(il est quelle heure|quelle heure il est|quelle heure est il|quelle heure qu il est|c est quoi l heure|t as l heure|l heure)${FIN_POLI}$`).test(t))
@@ -442,7 +443,8 @@ function reponseLocale(t, cfg) {
   const ongletYoutube = /\b(ouvre|ouvrir|ferme|fermer|quitte)\b/.test(t) && /\byoutube\b/.test(t) && !/\b(musique|video|toune|chanson)\b/.test(t);
   // « Change de toune », « remets celle d'avant », « mets ça en aléatoire »
   const commande = commandeDeLecteur(t);
-  if (commande) return { texte: '', actions: [{ genre: 'lecteur', commande }] };
+  // « Mets-le à 5 minutes » sans vidéo qui joue : peut-être son minuteur, le cerveau verra
+  if (commande && (musique || !commande.startsWith('aller '))) return { texte: '', actions: [{ genre: 'lecteur', commande }] };
   if (mots <= 8 && /\b(musique|video|youtube|toune|chanson)\b/.test(t) && !ongletYoutube) {
     const c = /\b(arrete|arreter|stop|stoppe|coupe|ferme|enleve)\b/.test(t) ? 'stop'
       : /\bpause\b/.test(t) ? 'pause'
@@ -1244,7 +1246,8 @@ function actionCalendrier(contenu, emettre, texteLui) {
   return null;
 }
 
-function actionDepuisMarque(genre, contenu, emettre, texteLui = '') {
+// reponse : ce que les marques d'une même réponse partagent (la vidéo qu'elle ouvre)
+function actionDepuisMarque(genre, contenu, emettre, texteLui = '', reponse = {}) {
   const normal = contenu.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
   if (genre === 'MUSIQUE' || genre === 'VIDEO') {
     // [MUSIQUE: rock | aléatoire] ; l'aléatoire compte aussi s'il l'a dit et que Claude l'a oublié
@@ -1254,19 +1257,29 @@ function actionDepuisMarque(genre, contenu, emettre, texteLui = '') {
     const options = normal.split('|').slice(1).join(' ');
     const lui = texteLui.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
     const aleatoire = musique && /aleatoire|hasard|shuffle|melang/.test(options + ' ' + lui);
-    const envoyer = (liste) => emettre({ type: 'action', genre: 'youtube', mode: musique ? 'mini' : 'grand', requete, liste, aleatoire });
+    // [VIDEO: changer ses pneus | à 5:00] ; ou il l'a dit (« pis avance-la à la cinquième minute ») et Claude l'a oublié
+    const sansPonctuation = (t) => t.replace(/[^a-z0-9]+/g, ' ').trim();
+    const video = { debut: musique ? null : debutDemande(sansPonctuation(options)) || momentDit(sansPonctuation(options)) || debutDemande(sansPonctuation(lui)) };
+    reponse.video = video;
+    const envoyer = (liste) => {
+      video.partie = true;
+      emettre({ type: 'action', genre: 'youtube', mode: musique ? 'mini' : 'grand', requete, liste, aleatoire, debut: video.debut || 0 });
+    };
     return chercherYoutube(requete, { musique })
       .then(envoyer)
       .catch((e) => { console.log('[youtube] recherche impossible :', e.message); envoyer([]); });
   }
   if (genre === 'LECTEUR') {
     const c = commandeDeLecteur(normal.replace(/[^a-z0-9]+/g, ' ')) // « recule 10 secondes », « plein écran »…
-      || /aleatoire|hasard|shuffle|melang/.test(normal) ? (/arret|enleve|pas|plus|desactiv|ordre/.test(normal) ? 'ordre' : 'aleatoire')
+      || (/aleatoire|hasard|shuffle|melang/.test(normal) ? (/arret|enleve|pas|plus|desactiv|ordre/.test(normal) ? 'ordre' : 'aleatoire')
       : /ordre/.test(normal) ? 'ordre'
       : /stop|arret|ferme|coupe/.test(normal) ? 'stop' : /pause/.test(normal) ? 'pause'
       : /repr|repar|play|continu/.test(normal) ? 'reprendre' : /suiv|prochain|next/.test(normal) ? 'suivante'
       : /preced|avant/.test(normal) ? 'precedente' : /plus fort|monte/.test(normal) ? 'plus fort'
-      : /moins fort|baisse/.test(normal) ? 'moins fort' : null;
+      : /moins fort|baisse/.test(normal) ? 'moins fort' : null);
+    // « Ouvre un tutoriel pis avance-le à 5 minutes » : la vidéo de cette réponse-là n'est pas encore partie, elle commencera là
+    const saut = c && c.match(/^(?:aller|avancer) (\d+)$/);
+    if (saut && reponse.video && !reponse.video.partie) { reponse.video.debut = Number(saut[1]); return null; }
     if (c) emettre({ type: 'action', genre: 'lecteur', commande: c });
     return null;
   }
@@ -2134,15 +2147,16 @@ async function traiterDemande(texte, demande, emettre) {
   const phrases = new Decoupeur((p) => { phraseDite = true; emettre({ type: 'phrase', texte: p }); });
   // Une réponse faite seulement d'une marque (ex. [CALENDRIER: …]) : il dit au moins que c'est fait
   const direAuMoinsFait = () => { if (!phraseDite) emettre({ type: 'phrase', texte: 'C\'est fait.' }); };
+  const pourCetteReponse = {};
   const decoupe = new FiltreActions((t) => phrases.ajouter(t), () => phrases.finir(),
-    (genre, contenu) => actionDepuisMarque(genre, contenu, emettre, texte));
+    (genre, contenu) => actionDepuisMarque(genre, contenu, emettre, texte, pourCetteReponse));
 
   const texteNormal = texte.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ');
 
   // ---- 0. Heure, date, minuteur, musique, son de l'ordi, ouvrir et fermer : réponse instantanée ----
   const app = commandeApp(texteNormal, demande.app); // ouvrir, fermer, agrandir… le canvas, le calendrier
   const calcul = calculAtelier(texte); // fractions, pieds et pouces, conversions, béton, peinture, bardeaux
-  const locale = (!demande.musique && await reponseVoix(texteNormal, cfg, true)) || reponseLocale(texteNormal, cfg) || reponseListe(texte) || reponseEcole(texte) || (calcul && { texte: calcul }) || reponseRepete(texteNormal, cfg)
+  const locale = (!demande.musique && await reponseVoix(texteNormal, cfg, true)) || reponseLocale(texteNormal, cfg, demande.musique) || reponseListe(texte) || reponseEcole(texte) || (calcul && { texte: calcul }) || reponseRepete(texteNormal, cfg)
     || await reponseVoix(texteNormal, cfg) || await reponseCeQuiJoue(texteNormal, demande.musique)
     || (app && { texte: '', actions: [{ genre: 'app', ...app }] }) || await reponseOrdi(texteNormal, demande.app);
   if (locale) {

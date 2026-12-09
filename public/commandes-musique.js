@@ -25,25 +25,78 @@
   ];
   const dit = (listes, t) => listes.some((r) => r.test(t));
 
-  // Pour une vidéo : avancer, reculer, la vitesse, le plein écran
-  const NOMBRES = { un: 1, une: 1, deux: 2, trois: 3, quatre: 4, cinq: 5, six: 6, sept: 7, huit: 8, neuf: 9, dix: 10, quinze: 15,
-    vingt: 20, trente: 30, quarante: 40, 'quarante cinq': 45, cinquante: 50, soixante: 60 };
+  // Pour une vidéo : avancer, reculer, aller à un moment, la vitesse, le plein écran
+  const NOMBRES = { un: 1, une: 1, deux: 2, trois: 3, quatre: 4, cinq: 5, six: 6, sept: 7, huit: 8, neuf: 9, dix: 10,
+    onze: 11, douze: 12, treize: 13, quatorze: 14, quinze: 15, seize: 16, 'dix sept': 17, 'dix huit': 18, 'dix neuf': 19,
+    vingt: 20, 'vingt cinq': 25, trente: 30, quarante: 40, 'quarante cinq': 45, cinquante: 50, soixante: 60 };
+  const ORDINAUX = { premiere: 1, deuxieme: 2, troisieme: 3, quatrieme: 4, cinquieme: 5, sixieme: 6, septieme: 7, huitieme: 8,
+    neuvieme: 9, dixieme: 10, onzieme: 11, douzieme: 12, quinzieme: 15, vingtieme: 20, trentieme: 30 };
+  const NB = '(\\d+|' + Object.keys(NOMBRES).sort((a, b) => b.length - a.length).join('|') + ')';
+  const RE_PARTIE = new RegExp(`^${NB} (heures?|h|minutes?|min|secondes?|sec|s)(?: |$)`);
+  const RE_NOMBRE = new RegExp(`^${NB}$`);
+  const RE_MINUTE_N = new RegExp(`^minute ${NB}$`);
+  const nombre = (s) => (/^\d+$/.test(s) ? +s : NOMBRES[s]);
+  // « 30 secondes », « une minute et demie », « 2 minutes 30 », « 1 h 20 », « 5:30 » (arrive en « 5 30 ») → des secondes.
+  // Un nombre sans unité compte en secondes seulement si nuEnSecondes (« avance de 30 »).
+  function duree(s, nuEnSecondes) {
+    let m = s.match(/^(\d{1,3}) (\d\d)$/);
+    if (m) return +m[1] * 60 + +m[2];
+    let total = 0, unite = 0, reste = s;
+    while (reste) {
+      if ((m = reste.match(RE_PARTIE))) {
+        const u = /^h/.test(m[2]) ? 3600 : /^m/.test(m[2]) ? 60 : 1;
+        if (unite && u >= unite) return null;
+        total += nombre(m[1]) * u; unite = u;
+        reste = reste.slice(m[0].length).replace(/^et /, '');
+      } else if (unite > 1 && /^demie?$/.test(reste)) { total += unite / 2; reste = ''; }
+      else if ((m = reste.match(RE_NOMBRE)) && (unite > 1 || (!unite && nuEnSecondes))) { total += nombre(m[1]) * (unite ? unite / 60 : 1); reste = ''; }
+      else return null;
+    }
+    return total || null;
+  }
   // « 10 secondes », « dix secondes », « une minute », « un peu » → des secondes ; '' → 10 ; pas une durée → null
   function secondes(s) {
     s = (' ' + s + ' ').replace(/ (?:de|d|encore|plus loin|en arriere|en avant)(?= )/g, ' ').trim();
     if (!s || /^(?:un peu|un petit peu|un bout|un brin)$/.test(s)) return 10;
-    const m = s.match(/^(\d+|quarante cinq|[a-z]+)(?: (secondes?|minutes?|sec|min))?$/);
-    if (!m) return null;
-    const n = /^\d+$/.test(m[1]) ? +m[1] : NOMBRES[m[1]];
-    if (!n) return null;
-    return /^min/.test(m[2] || '') ? n * 60 : n;
+    return duree(s, true);
   }
+  // Un moment de la vidéo : « 5 minutes », « 2 minutes 30 », « 5:30 », « la minute 5 », « la cinquième minute », « la 5e minute »
+  function momentDit(s) {
+    s = s.trim().replace(/^la /, '');
+    let m;
+    if ((m = s.match(RE_MINUTE_N))) return nombre(m[1]) * 60;
+    if ((m = s.match(/^(\d+)(?:e|eme|ieme|er|ere) minute$/))) return +m[1] * 60;
+    if ((m = s.match(/^([a-z]+) minute$/)) && ORDINAUX[m[1]]) return ORDINAUX[m[1]] * 60;
+    return duree(s, false);
+  }
+  // Dans une demande de vidéo, où la commencer : « … pis avance-la à la cinquième minute » → 300 ; rien de dit → null.
+  // « Il y a 5 minutes » n'en est pas un, ni une heure de la journée (« je pars à 5 h »).
+  function debutDemande(t) {
+    const mots = t.split(' ');
+    for (let i = 0; i < mots.length; i++) {
+      if (mots[i] !== 'a' || mots[i - 1] === 'y') continue;
+      const j = mots[i + 1] === 'partir' && mots[i + 2] === 'de' ? i + 3 : i + 1;
+      for (let n = Math.min(6, mots.length - j); n >= 1; n--) {
+        const bout = mots.slice(j, j + n).join(' ');
+        if (/\b(?:h|heures?)\b/.test(bout)) continue;
+        const s = momentDit(bout);
+        if (s) return s;
+      }
+    }
+    return null;
+  }
+  const VERBE_ALLER = '(?:mets|met|mettre|avance|avancer|recule|reculer|va|vas|aller|saute|passe|amene|emmene|part|pars|partir|commence'
+    + '|recommence|reprends|reprend|repars|retourne|reviens|remets|remet|place)';
+  const RE_ALLER = new RegExp(`^(?:(?:la|le|l) )?${VERBE_ALLER}(?: (?:la video|la|le|l|ca|moi|nous))? (?:a|jusqu a|vers|rendu a|a partir de) (.+)$`);
   function commandeDeVideo(t) {
     let m;
+    if ((m = t.match(/^aller (\d+)$/))) return `aller ${m[1]}`;
+    // « Mets-la à 5 minutes », « avance jusqu'à la cinquième minute », « retourne à 2 minutes 30 »
+    if ((m = t.match(RE_ALLER))) { const s = momentDit(m[1]); if (s) return `aller ${s}`; }
     if (/^(?:recule|reviens|retourne) en arriere$/.test(t)) return 'en arriere'; // la page choisit : vidéo → 10 s, musique → toune d'avant
-    if ((m = t.match(/^(?:recule|reculer|reculez|rembobine|rewind)(?: (?:la video|ca))?(?: (.+))?$/))) { const s = secondes(m[1] || ''); return s ? `reculer ${s}` : null; }
+    if ((m = t.match(/^(?:(?:la|le) )?(?:recule|reculer|reculez|rembobine|rewind)(?: (?:la video|la|le|ca))?(?: (.+))?$/))) { const s = secondes(m[1] || ''); return s ? `reculer ${s}` : null; }
     if ((m = t.match(/^(?:reviens|retourne|va) en arriere(?: (?:de |d )?(.+))?$/))) { if (!m[1]) return 'en arriere'; const s = secondes(m[1]); return s ? `reculer ${s}` : null; }
-    if ((m = t.match(/^(?:avance|avancer|avancez|fast forward)(?: (?:la video|ca))?(?: (.+))?$/))) { const s = secondes(m[1] || ''); return s ? `avancer ${s}` : null; }
+    if ((m = t.match(/^(?:(?:la|le) )?(?:avance|avancer|avancez|fast forward)(?: (?:la video|la|le|ca))?(?: (.+))?$/))) { const s = secondes(m[1] || ''); return s ? `avancer ${s}` : null; }
     if ((m = t.match(/^(?:saute|passe|va) (?:de |d )?(.+?)(?: plus loin| en avant)?$/)) && /seconde|minute/.test(m[1])) { const s = secondes(m[1]); return s ? `avancer ${s}` : null; }
     if (/^(?:recommence|recommencer)(?: (?:la video|ca|du debut|au debut))?$|^(?:retourne|reviens|repars|remets|reprends)(?: (?:la video|ca))? (?:au|du) debut$/.test(t)) return 'debut';
     if (/^(?:ralentis|ralenti|ralentir|ralentit)(?: (?:la video|ca|un peu|encore))?$|^(?:mets|met)(?: (?:la video|ca))? (?:au |plus )?(?:ralenti|lent)$|^(?:moins vite|plus lentement|plus lent)$/.test(t)) return 'plus lent';
@@ -55,7 +108,8 @@
   }
 
   function commandeDeLecteur(texteNormal) {
-    const t = texteNormal.replace(/\b(hey|ok|jarvis|s il te plait|s il vous plait|stp|svp)\b/g, ' ').replace(/\s+/g, ' ').trim();
+    const t = texteNormal.replace(/\b(hey|ok|jarvis|s il te plait|s il vous plait|stp|svp)\b/g, ' ').replace(/\s+/g, ' ').trim()
+      .replace(/^(?:(?:est ce que )?(?:tu peux|peux tu|tu peux tu|pourrais tu|tu pourrais|veux tu|tu veux) |fais |fait )+/, '');
     const video = commandeDeVideo(t);
     if (video) return video;
     if (dit(PRECEDENTE, t)) return 'precedente';
@@ -65,6 +119,6 @@
     return null;
   }
 
-  if (typeof module === 'object' && module.exports) module.exports = { commandeDeLecteur };
+  if (typeof module === 'object' && module.exports) module.exports = { commandeDeLecteur, momentDit, debutDemande };
   else racine.commandeDeLecteur = commandeDeLecteur;
 })(this);
