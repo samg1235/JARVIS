@@ -93,9 +93,12 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 .jour.serre .ev:has(.h) { -webkit-line-clamp: 2; }
 .ev[hidden], .plus[hidden] { display: none; }
 .ev.journee { border-left-color: var(--journee); background: var(--journee); }
+/* Les visites du carnet des écoles : ce qui s'est passé, en retrait des rendez-vous */
+.ev.visite { border-left-color: var(--pale); background: rgba(255, 255, 255, 0.05); color: var(--doux); font-weight: 500; }
 .plus { color: var(--doux); font-size: 13px; }
 .points { display: none; gap: 4px; }
 .points i { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+.points i.visite { background: none; box-shadow: inset 0 0 0 1.5px var(--doux); }
 /* Canvas étroit : les cases sont trop petites pour un mot lisible, des points au lieu des titres */
 @media (max-width: 720px) {
   .grille, .jours-semaine { gap: 3px; }
@@ -128,6 +131,9 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 .ligne-ev .t { font-size: clamp(20px, 2.5vw, 28px); font-weight: 560; overflow-wrap: anywhere; }
 .ligne-ev .r { display: block; margin-top: 2px; color: var(--doux); font-size: 14px; font-weight: 400; }
 .rien { padding: 10px 0; color: var(--pale); font-size: 20px; }
+.ligne-ev.visite:hover { background: none; }
+.sous-titre { margin: 16px 0 2px; color: var(--doux); font-size: 14px; font-weight: 650; letter-spacing: 0.06em; text-transform: uppercase; }
+.sous-titre:first-child { margin-top: 0; }
 @media (max-width: 560px) {
   .jour-l { grid-template-columns: 1fr; gap: 10px; }
   .ligne-ev { grid-template-columns: 84px 1fr; gap: 12px; }

@@ -28,6 +28,7 @@ let mois = (() => { const d = jourChoisi ? dateDe(jourChoisi) : new Date(); retu
 let aFaireBriller = params.get('id') || ''; // ce que Jarvis vient d'ajouter
 let version = null;
 let evenements = [];
+let visites = []; // le carnet des écoles : où il est allé, dit à Jarvis (pas modifiable ici)
 
 // Les jours à demander au serveur pour ce qui est affiché
 function plage() {
@@ -52,6 +53,7 @@ async function charger(redessiner = false, direction = '') {
     if (!redessiner && j.version === version) return;
     version = j.version;
     evenements = j.evenements;
+    visites = j.visites || [];
     dessiner(direction);
   } catch (e) {
     console.warn('[calendrier]', e);
@@ -63,14 +65,16 @@ function montrerErreur(texte) {
   $('erreur').hidden = !texte;
 }
 
-function parJour() {
+function parJour(liste = evenements) {
   const m = new Map();
-  for (const e of evenements) {
+  for (const e of liste) {
     if (!m.has(e.date)) m.set(e.date, []);
     m.get(e.date).push(e);
   }
   return m;
 }
+const MOMENTS = { matin: 'Le matin', 'après-midi': "L'après-midi", journée: 'Toute la journée', soir: 'Le soir' };
+const quandVisite = (v) => (v.debut && v.fin ? `${heureTexte(v.debut)} à ${heureTexte(v.fin)}` : MOMENTS[v.moment] || 'Visite');
 
 function dessiner(direction = '') {
   document.querySelectorAll('.vues button').forEach((b) => b.classList.toggle('actif', b.dataset.vue === vue));
@@ -97,10 +101,12 @@ function dessinerMois(direction) {
   const { du } = plage();
   const auj = aujourdhui();
   const jours = parJour();
+  const joursVisites = parJour(visites);
   for (let i = 0; i < 42; i++) {
     const d = decaler(du, i);
     const t = texteDate(d);
     const evs = jours.get(t) || [];
+    const vis = joursVisites.get(t) || [];
     const b = el('button', 'jour');
     b.type = 'button';
     if (d.getMonth() !== mois.getMonth()) b.classList.add('dehors');
@@ -108,7 +114,7 @@ function dessinerMois(direction) {
     if (t === auj) b.classList.add('auj'); else if (t < auj) b.classList.add('passe');
     if (t === jourChoisi) b.classList.add('choisi');
     b.setAttribute('aria-label', d.toLocaleDateString('fr-CA', { weekday: 'long', day: 'numeric', month: 'long' }) +
-      (evs.length ? ` : ${evs.map((e) => e.titre).join(', ')}` : ''));
+      (evs.length ? ` : ${evs.map((e) => e.titre).join(', ')}` : '') + (vis.length ? `. Allé à ${vis.map((v) => v.ecole).join(', ')}` : ''));
     b.append(el('span', 'num', String(d.getDate())));
     for (const e of evs) {
       const ligne = el('span', 'ev' + (e.heure ? '' : ' journee') + (e.id === aFaireBriller ? ' nouveau' : ''));
@@ -116,12 +122,14 @@ function dessinerMois(direction) {
       ligne.append(document.createTextNode(e.titre));
       b.append(ligne);
     }
-    if (evs.length) {
+    for (const v of vis) b.append(el('span', 'ev visite', v.ecole));
+    if (evs.length || vis.length) {
       const plus = el('span', 'plus');
       plus.hidden = true;
       b.append(plus);
       const points = el('span', 'points');
       for (let k = 0; k < Math.min(evs.length, 4); k++) points.append(el('i'));
+      for (let k = 0; k < Math.min(vis.length, 4 - Math.min(evs.length, 4)); k++) points.append(el('i', 'visite'));
       b.append(points);
     }
     b.onclick = () => ouvrirJour(t);
@@ -203,14 +211,26 @@ function fermerFeuilles() {
 document.querySelectorAll('[data-fermer]').forEach((b) => (b.onclick = fermerFeuilles));
 document.querySelectorAll('.voile').forEach((v) => v.addEventListener('pointerdown', (e) => { if (e.target === v) fermerFeuilles(); }));
 
+// Une visite du carnet des écoles : seulement affichée (il la corrige en le disant à Jarvis)
+function ligneVisite(v) {
+  const l = el('div', 'ligne-ev visite');
+  l.append(el('span', 'h journee', quandVisite(v)));
+  const t = el('span', 't', v.ecole);
+  if (v.note) t.append(el('span', 'r', v.note));
+  l.append(t);
+  return l;
+}
+
 // Un jour vide ouvre tout de suite l'ajout ; un jour occupé montre ce qu'il y a
 function ouvrirJour(t) {
   jourChoisi = t;
   dessinerMois('');
   const evs = parJour().get(t) || [];
-  if (!evs.length) return ouvrirForm({ date: t });
+  const vis = parJour(visites).get(t) || [];
+  if (!evs.length && !vis.length) return ouvrirForm({ date: t });
   $('jourTitre').textContent = dateDe(t).toLocaleDateString('fr-CA', { weekday: 'long', day: 'numeric', month: 'long' });
-  $('jourEvenements').replaceChildren(...evs.map(ligneEvenement));
+  $('jourEvenements').replaceChildren(...evs.map(ligneEvenement),
+    ...(vis.length ? [el('div', 'sous-titre', 'Carnet des écoles'), ...vis.map(ligneVisite)] : []));
   $('jourAjouter').onclick = () => ouvrirForm({ date: t });
   $('voileJour').hidden = false;
 }

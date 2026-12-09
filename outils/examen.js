@@ -171,6 +171,20 @@ const TESTS = [
   { cat: 'Répète', etapes: ['Combien font 37 fois 22 ?', 'Répète.'], verif: (rs) => /814/.test(rs[1].reponse) && rs[1].secondes < 1 ? '' : 'n\'a pas répété 814' },
   { cat: 'Répète', etapes: ['Combien font 37 fois 22 ?', "Écris-le à l'écran."], verif: (rs) => /écran/i.test(rs[1].reponse) ? '' : 'pas mis à l\'écran' },
 
+  // Son carnet des écoles (l'examen se sert d'un carnet à part, en mémoire)
+  { cat: 'Écoles', etapes: ["Aujourd'hui je suis allé à Eurêka.", "Où je suis allé aujourd'hui ?"],
+    verif: (rs) => /eur[eê]ka/i.test(rs[1].reponse) && rs[0].secondes < 1 && rs[1].secondes < 1 ? '' : 'Eurêka pas noté tout de suite' },
+  { cat: 'Écoles', etapes: ["Hier je suis allé à l'école Sainte-Marie de 8 h à midi.", "J'étais où hier ?"],
+    verif: (rs) => /Sainte-Marie/i.test(rs[1].reponse) && /midi/.test(rs[1].reponse) ? '' : 'Sainte-Marie ou les heures pas notées' },
+  { cat: 'Écoles', etapes: ['Ce matin je suis allé à Eurêka pis cet après-midi à Sainte-Marie.', 'Quand je suis allé à Sainte-Marie la dernière fois ?'],
+    verif: (rs) => /aujourd'hui/i.test(rs[1].reponse) && /apr[eè]s-midi/i.test(rs[1].reponse) ? '' : 'les deux écoles pas notées' },
+  { cat: 'Écoles', etapes: ['Je suis allé à Eurêka hier.', "Aujourd'hui j'ai travaillé à Eurêka.", 'Combien de fois je suis allé à Eurêka ?'],
+    verif: (rs) => /^2 fois/i.test(rs[2].reponse) ? '' : 'pas 2 fois' },
+  { cat: 'Écoles', etapes: ["Aujourd'hui je suis allé à Eurêka.", "Non, c'était pas Eurêka, c'était Sainte-Marie.", "Où je suis allé aujourd'hui ?"],
+    verif: (rs) => /Sainte-Marie/i.test(rs[2].reponse) && !/eur[eê]ka/i.test(rs[2].reponse) ? '' : 'correction pas faite' },
+  { cat: 'Écoles', etapes: ['Je suis allé chez Canac acheter des vis.', "Où je suis allé aujourd'hui ?"],
+    verif: (rs) => /rien/i.test(rs[1].reponse) ? '' : 'Canac noté comme une école' },
+
   // Plusieurs choses à la fois
   { cat: 'Double', etapes: ['Mets un rappel à 16 h pour fermer la porte de garage pis donne-moi la météo.'], verif: ([r]) => {
     if (!r.actions.some((a) => a.genre === 'rappel' && a.heure === '16:00')) return 'rappel oublié';

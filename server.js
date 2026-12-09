@@ -17,6 +17,7 @@ const INTERNE = path.join(WS, '.bob');             // fichiers internes
 const { commandeDeLecteur } = require(path.join(PUBLIC, 'commandes-musique.js')); // aussi utilisé par la page
 const { calculAtelier } = require('./calculs.js');
 const { commandeListe, creerListes, listeDite, enumerer, resumeListes, listeEnPage, cleListe } = require('./listes.js');
+const { commandeEcole, creerCarnet, resumeCarnet, carnetEnPage, jourEnMots, aLEcole, visitesEnMots, quandDansLaJournee, fois, cle: cleEcole } = require('./ecoles.js');
 const { commandeApp, marqueApp, aideApp, partieEnAvant, PARTIES_IDS } = require(path.join(PUBLIC, 'commandes-app.js'));
 const CONVERSATIONS = path.join(WS, 'conversations'); // chaque conversation, en entier
 const MEMOIRE = path.join(WS, 'MEMOIRE.md');         // l'essentiel, que Jarvis a toujours en tête
@@ -519,6 +520,105 @@ function reponseListe(texte) {
   if (!c || (!c.nom && c.action !== 'toutes' && lesListes().toutes().length !== 1)) return null;
   const dit = faireListe(c);
   return dit ? { texte: dit } : null;
+}
+
+// ---------------------------------------------------------------
+// Son carnet des écoles : « aujourd'hui je suis allé à Eurêka », « où je suis allé hier ? »
+// Aussi montré dans le calendrier. Les corrections compliquées passent par le cerveau ([ECOLE: …]).
+// ---------------------------------------------------------------
+const carnetGarde = creerCarnet(path.join(WS, 'ecoles.json'));
+let carnetExamen = creerCarnet(null); // l'examen ne touche pas au vrai carnet ; vidé à chaque situation
+const leCarnet = () => (modeExamen ? carnetExamen : carnetGarde);
+function montrerCarnet(du, au, dit) {
+  // Un mois au complet (ou jusqu'à aujourd'hui) : son nom, plus clair à l'écran que « ce mois-ci »
+  const mois = du && au && du.slice(0, 7) === au.slice(0, 7) && du.endsWith('-01')
+    ? new Date(+du.slice(0, 4), +du.slice(5, 7) - 1, 1).toLocaleDateString('fr-CA', { month: 'long', year: 'numeric' }) : '';
+  const titre = mois || dit;
+  afficherDansCanvas('mes-ecoles.md', carnetEnPage(leCarnet().entre(du, au), `Mes écoles${titre ? ` — ${titre}` : ''}`));
+}
+// Les visites groupées par jour, dans l'ordre : [[date, [visites]], …]
+const parJourEcoles = (vs) => [...vs.reduce((m, v) => m.set(v.date, [...(m.get(v.date) || []), v]), new Map())];
+function reponseEcole(texte) {
+  const carnet = leCarnet();
+  const auj = new Date();
+  const c = commandeEcole(texte, auj, carnet.ecoles());
+  if (!c) return null;
+  const memeEcole = (nom) => (v) => cleEcole(v.ecole) === cleEcole(nom);
+  if (c.action === 'noter') {
+    const notees = carnet.noter(c.visites);
+    return { texte: `C'est noté : ${parJourEcoles(notees).map(([d, vs]) => `${jourEnMots(d, auj)} ${visitesEnMots(vs)}`).join(' ; ')}.` };
+  }
+  if (c.action === 'ou') {
+    const vs = carnet.entre(c.du, c.au);
+    if (c.verifier) {
+      if (vs.some(memeEcole(c.verifier))) return { texte: `Oui, ${c.dit}, tu es allé ${visitesEnMots(vs.filter(memeEcole(c.verifier)))}.` };
+      return { texte: vs.length ? `Non. ${majuscule(c.dit)}, tu es allé ${visitesEnMots(vs)}.` : `Non, j'ai rien dans ton carnet pour ${c.dit}.` };
+    }
+    if (!vs.length) return { texte: `J'ai rien dans ton carnet pour ${c.dit}.` };
+    const ecoles = [...new Map(vs.map((v) => [cleEcole(v.ecole), v.ecole])).values()];
+    if (c.compter) return { texte: `${majuscule(c.dit)}, ${ecoles.length} école${ecoles.length > 1 ? 's' : ''} : ${enumerer(ecoles)}.` };
+    const jours = parJourEcoles(vs);
+    if (jours.length > 7) { // trop long à écouter : le résumé, et le détail à l'écran
+      montrerCarnet(c.du, c.au, c.dit);
+      return { texte: `${majuscule(c.dit)}, ${vs.length} visites dans ${ecoles.length} école${ecoles.length > 1 ? 's' : ''}. C'est à l'écran.` };
+    }
+    if (jours.length === 1 && c.du === c.au) return { texte: `${majuscule(c.dit)}, tu es allé ${visitesEnMots(vs)}.` };
+    return { texte: `${majuscule(c.dit)} : ${jours.map(([d, l]) => `${jourEnMots(d, auj)} ${visitesEnMots(l)}`).join(' ; ')}.` };
+  }
+  if (c.action === 'derniere' || c.action === 'combien') {
+    const nom = carnet.nomConnu(c.ecole);
+    if (!nom) return { texte: `J'ai pas ${c.ecole} dans ton carnet.` };
+    if (c.action === 'derniere') {
+      const v = carnet.toutes().filter(memeEcole(nom)).pop();
+      const quand = quandDansLaJournee(v);
+      return { texte: `La dernière fois ${aLEcole(nom)}, c'était ${jourEnMots(v.date, auj)}${quand ? `, ${quand}` : ''}.` };
+    }
+    const jours = [...new Set(carnet.entre(c.du, c.au).filter(memeEcole(nom)).map((v) => v.date))];
+    if (!jours.length) return { texte: `Aucune fois${c.dit ? ` ${c.dit}` : ''}.` };
+    const lesquels = jours.length <= 5 ? ` : ${enumerer(jours.map((d) => jourEnMots(d, auj)))}` : '';
+    return { texte: `${majuscule(fois(jours.length))}${c.dit ? ` ${c.dit}` : ''}${lesquels}.` };
+  }
+  if (c.action === 'montrer') {
+    montrerCarnet(c.du, c.au, c.dit);
+    return { texte: 'C\'est à l\'écran.' };
+  }
+  if (c.action === 'enlever') {
+    let enlevees;
+    if (c.derniere) enlevees = carnet.enleverDerniere();
+    else {
+      const nom = carnet.nomConnu(c.ecole);
+      if (!nom) return null; // « enlève le minuteur d'aujourd'hui » : pas pour le carnet
+      enlevees = carnet.enlever(nom, c.date);
+    }
+    if (!enlevees.length) return { texte: c.derniere ? 'Ton carnet est vide.' : `Je trouve pas ${c.ecole}${c.date ? ` ${jourEnMots(c.date, auj)}` : ''} dans ton carnet.` };
+    return { texte: `C'est enlevé : ${enlevees.map((v) => `${jourEnMots(v.date, auj)} ${aLEcole(v.ecole)}`).join(', ')}.` };
+  }
+  return null;
+}
+// [ECOLE: noter | 2026-12-09 | Eurêka | 08:00-12:00 | réparé la porte]   [ECOLE: enlever | 2026-12-09 | Eurêka]
+// [ECOLE: montrer] (ce mois-ci) ou [ECOLE: montrer | 2026-11]
+function actionEcole(contenu) {
+  const [quoi, date, ecole, heures = '', ...reste] = contenu.split('|').map((x) => x.trim());
+  const q = simple(quoi);
+  const carnet = leCarnet();
+  if (/^(note|ajoute)/.test(q) && dateValide(date) && ecole) {
+    const v = { date, ecole: ecole.slice(0, 80) };
+    const h = /^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/.exec(heures);
+    const moment = { matin: 'matin', apresmidi: 'après-midi', journee: 'journée', soir: 'soir' }[simple(heures)];
+    const note = [...(h || moment || !heures ? [] : [heures]), ...reste].join(', ').trim();
+    if (h) { v.debut = `${h[1].padStart(2, '0')}:${h[2]}`; v.fin = `${h[3].padStart(2, '0')}:${h[4]}`; }
+    if (h && !(heureValide(v.debut) && heureValide(v.fin))) { delete v.debut; delete v.fin; }
+    if (moment) v.moment = moment;
+    if (note) v.note = note.slice(0, 120);
+    carnet.noter([v]);
+  } else if (/^(enleve|efface|retire)/.test(q) && ecole) {
+    carnet.enlever(ecole, dateValide(date) ? date : null);
+  } else if (/^(montre|affiche)/.test(q)) {
+    const m = /^(\d{4})-(\d{2})$/.exec(date || '');
+    const premier = m ? new Date(+m[1], +m[2] - 1, 1) : new Date(new Date().getFullYear(), new Date().getMonth(), 1);
+    const dernier = new Date(premier.getFullYear(), premier.getMonth() + 1, 0);
+    montrerCarnet(texteDate(premier), texteDate(dernier), '');
+  } else console.log('[ecoles] marque pas comprise :', contenu);
 }
 
 // ---------------------------------------------------------------
@@ -1059,7 +1159,7 @@ function ouvrirNavigateur(url) {
 
 // Les modèles demandent des actions avec des marques : [MUSIQUE: ...] [VIDEO: ...] [LECTEUR: ...]
 // [MINUTEUR: ...] [RAPPEL: ...] [RETENIR: ...] [OUBLIER: ...] [CALENDRIER: ...] [SON: ...] [OUVRIR: ...] [FERMER: ...] [APP: ...]
-// [LISTE: ...] [VOIX: ...].
+// [LISTE: ...] [VOIX: ...] [ECOLE: ...].
 // Elles sont retirées de ce qui est dit, puis faites ici ou envoyées à la page.
 class FiltreActions {
   constructor(sortie, finSortie, surAction) {
@@ -1080,7 +1180,7 @@ class FiltreActions {
       const marque = this.tampon.slice(0, j + 1);
       this.tampon = this.tampon.slice(j + 1);
       if (/^\[\s*GROS\s*\]$/i.test(marque)) continue; // passage au gros cerveau : jamais lu à voix haute
-      const m = marque.match(/^\[\s*(MUSIQUE|VID[EÉ]O|LECTEUR|MINUTEUR|RAPPEL|ANNULER|RETENIR|OUBLIER|CALENDRIER|SON|OUVRIR|FERMER|APP|LISTE|VOIX)\s*:\s*([^\]]*)\]$/i);
+      const m = marque.match(/^\[\s*(MUSIQUE|VID[EÉ]O|LECTEUR|MINUTEUR|RAPPEL|ANNULER|RETENIR|OUBLIER|CALENDRIER|SON|OUVRIR|FERMER|APP|LISTE|VOIX|[EÉ]COLE)\s*:\s*([^\]]*)\]$/i);
       if (m) {
         const p = this.surAction(m[1].toUpperCase().replace('É', 'E'), m[2].trim());
         if (p) this.promesses.push(p);
@@ -1191,6 +1291,7 @@ function actionDepuisMarque(genre, contenu, emettre, texteLui = '') {
     return null;
   }
   if (genre === 'CALENDRIER') return actionCalendrier(contenu, emettre, texteLui);
+  if (genre === 'ECOLE') { actionEcole(contenu); return null; }
   if (genre === 'LISTE') { // [LISTE: ajouter | quincaillerie | vis 2 pouces ; clous]
     const [quoi, nom, ...reste] = contenu.split('|').map((x) => x.trim());
     const action = { ajoute: 'ajouter', enleve: 'enlever', retire: 'enlever', vide: 'vider', efface: 'vider', montre: 'montrer', affiche: 'montrer', lis: 'lire' }[
@@ -2041,7 +2142,7 @@ async function traiterDemande(texte, demande, emettre) {
   // ---- 0. Heure, date, minuteur, musique, son de l'ordi, ouvrir et fermer : réponse instantanée ----
   const app = commandeApp(texteNormal, demande.app); // ouvrir, fermer, agrandir… le canvas, le calendrier
   const calcul = calculAtelier(texte); // fractions, pieds et pouces, conversions, béton, peinture, bardeaux
-  const locale = (!demande.musique && await reponseVoix(texteNormal, cfg, true)) || reponseLocale(texteNormal, cfg) || reponseListe(texte) || (calcul && { texte: calcul }) || reponseRepete(texteNormal, cfg)
+  const locale = (!demande.musique && await reponseVoix(texteNormal, cfg, true)) || reponseLocale(texteNormal, cfg) || reponseListe(texte) || reponseEcole(texte) || (calcul && { texte: calcul }) || reponseRepete(texteNormal, cfg)
     || await reponseVoix(texteNormal, cfg) || await reponseCeQuiJoue(texteNormal, demande.musique)
     || (app && { texte: '', actions: [{ genre: 'app', ...app }] }) || await reponseOrdi(texteNormal, demande.app);
   if (locale) {
@@ -2057,7 +2158,7 @@ async function traiterDemande(texte, demande, emettre) {
   const infos = await infosPour(texteNormal, cfg);
   const sansInfos = !infos && (MOTS_METEO.test(texteNormal) || MOTS_NOUVELLES.test(texteNormal));
   demande.infos = [ecranDeJarvis(demande.app), demande.musique && `Musique qui joue en ce moment dans Jarvis : « ${demande.musique} »`,
-    resumeListes(lesListes()), infos]
+    resumeListes(lesListes()), resumeCarnet(leCarnet()), infos]
     .filter(Boolean).join('\n');
   const motsGros = /\b(canvas|ecran|montre|montrer|affiche|afficher|dessine|dessiner|diagramme|plan|plans|schema|croquis|tableau|3d|modele|note|notes|prends en note|ecris|ecrire|ajoute|ajouter|enleve|modifie|change le|sauvegarde|enregistre|garde|fichier|document|cherche|chercher|recherche|internet|google|en ligne|prix|ouvre|ouvrir)\b/;
   // Musique, vidéos, minuteurs, rappels : pas besoin d'Internet pour le modèle (Jarvis s'en occupe)
@@ -2664,7 +2765,7 @@ const serveur = http.createServer(async (req, res) => {
       if (demandeCourante) demandeCourante.annuler();
       const corpsNC = await lireCorps(req).catch(() => ({}));
       const echanges = (corpsNC && corpsNC.examen) ? [] : historique.slice(); // examen : pas de résumé en mémoire
-      if (corpsNC && corpsNC.examen) listesExamen = creerListes(null);
+      if (corpsNC && corpsNC.examen) { listesExamen = creerListes(null); carnetExamen = creerCarnet(null); }
       const fichierConv = conversation ? conversation.fichier : '';
       const oublis = oublisEnCours;
       historique = [];
@@ -2705,7 +2806,9 @@ const serveur = http.createServer(async (req, res) => {
       if (!dateValide(du) || !dateValide(au) || au < du || new Date(au) - new Date(du) > 400 * 864e5) {
         return envoyerJSON(res, 400, { ok: false, erreur: 'dates' });
       }
-      return envoyerJSON(res, 200, { ok: true, version: versionCalendrier(), evenements: occurrences(du, au) });
+      // Les visites du carnet des écoles s'affichent aussi, à part des rendez-vous
+      return envoyerJSON(res, 200, { ok: true, version: Math.max(versionCalendrier(), carnetGarde.version()),
+        evenements: occurrences(du, au), visites: carnetGarde.entre(du, au) });
     }
     if (p === '/api/calendrier/ajouter' && req.method === 'POST') {
       const ev = ajouterEvenement(await lireCorps(req));
