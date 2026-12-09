@@ -263,6 +263,10 @@ body.avec-ecran .minuteurs { left: calc((100vw - var(--largeur-canvas)) / 2); }
 .lecteur.grand { left: 50%; bottom: auto; top: 50%; transform: translate(-50%, -50%); width: min(1100px, 86vw); z-index: 12; }
 body.avec-ecran .lecteur.grand { left: calc((100vw - var(--largeur-canvas)) / 2); width: min(900px, calc(100vw - var(--largeur-canvas) - 48px)); }
 .lecteur.grand .lecteur-titre { font-size: 17px; }
+/* « Plein écran » à la voix : la vidéo prend toute la fenêtre (le vrai plein écran demande un clic) */
+.lecteur.plein, body.avec-ecran .lecteur.plein { left: 0; top: 0; bottom: 0; transform: none; width: 100vw; height: 100vh; border-radius: 0; z-index: 30;
+  display: flex; flex-direction: column; background: #000; }
+.lecteur.plein .lecteur-corps { flex: 1; aspect-ratio: auto; }
 
 /* ---------- Lisible de loin (garage) ---------- */
 .echange { margin: 2.2vh auto 1.6vh; max-width: 980px; }

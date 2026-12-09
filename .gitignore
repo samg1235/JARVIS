@@ -1,7 +1,9 @@
 # Jamais publié : réglages, mémoire, conversations, fichiers de l'ordi
 config.json
 bob/MEMOIRE.md
+bob/APP.md
 bob/calendrier*.json*
+bob/listes.json*
 bob/souvenirs/
 bob/conversations/
 bob/documents/

@@ -50,9 +50,9 @@ function appliquer(minuteurs, actions) {
   }
 }
 
-async function demander(texte, minuteurs) {
+async function demander(texte, minuteurs, musique = '', app = {}) {
   const debut = Date.now();
-  const r = await requete('/api/demander', { texte, minuteurs, examen: true });
+  const r = await requete('/api/demander', { texte, minuteurs, examen: true, musique, app });
   const ev = r.corps.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
   const reponse = ev.filter((e) => e.type === 'phrase').map((e) => e.texte).join(' ');
   const premiere = ev.findIndex((e) => e.type === 'phrase');
@@ -111,6 +111,13 @@ const TESTS = [
   { cat: 'Musique', etapes: ['Mets de la musique country.'], verif: ([r]) => r.actions.some((a) => a.genre === 'youtube' && /country/i.test(a.requete)) ? '' : 'pas de musique country lancée' },
   { cat: 'Musique', etapes: ['Montre-moi une vidéo pour changer des plaquettes de frein.'], verif: ([r]) => r.actions.some((a) => a.genre === 'youtube' && a.mode === 'grand') ? '' : 'pas de vidéo lancée' },
   { cat: 'Musique', etapes: ['Arrête la musique.'], verif: ([r]) => r.actions.some((a) => a.genre === 'lecteur' && a.commande === 'stop') ? '' : 'musique pas arrêtée' },
+  { cat: 'Musique', etapes: ['Mets du rock en aléatoire.'], verif: ([r]) => {
+    const a = r.actions.find((x) => x.genre === 'youtube'); if (!a) return 'pas de musique lancée';
+    if (!a.aleatoire) return 'pas en aléatoire';
+    return a.liste.length >= 8 ? '' : `seulement ${a.liste.length} tounes trouvées`; } },
+  { cat: 'Musique', etapes: ['Change de toune.'], verif: ([r]) => r.actions.some((a) => a.genre === 'lecteur' && a.commande === 'suivante') ? '' : 'toune pas changée' },
+  { cat: 'Musique', etapes: ["Remets celle d'avant."], verif: ([r]) => r.actions.some((a) => a.genre === 'lecteur' && a.commande === 'precedente') ? '' : 'pas remis celle d\'avant' },
+  { cat: 'Musique', musique: 'AC/DC - Thunderstruck (Official Video)', etapes: ["C'est quoi qui joue ?"], verif: ([r]) => /thunderstruck/i.test(r.reponse) ? '' : 'n\'a pas dit le nom de la toune' },
 
   // Internet
   { cat: 'Internet', etapes: ['Quelle température il va faire demain ?'], verif: ([r]) => /degr|°|celsius|moins \d|\d+ ?°/i.test(r.reponse) || /\d/.test(r.reponse) ? '' : 'pas de température' },
@@ -124,6 +131,45 @@ const TESTS = [
   { cat: 'Ordi', etapes: ['Ouvre Facebook.'], verif: ([r]) => /facebook/i.test(r.reponse) && r.secondes < 2 ? '' : 'Facebook pas ouvert tout de suite' },
   { cat: 'Ordi', etapes: ['Ferme Facebook.'], verif: ([r]) => /ferm/i.test(r.reponse) ? '' : 'Facebook pas fermé' },
   { cat: 'Ordi', etapes: ['Météo pour demain ?'], verif: ([r]) => r.secondes < 6 ? '' : `trop lent pour la météo (${r.secondes.toFixed(1)} s)` },
+
+  // L'app de Jarvis (canvas, calendrier, historique…) : tout de suite, sans cerveau
+  { cat: 'App', etapes: ['Ferme le canvas.'], app: { ouvert: ['canvas'], grand: [], affiche: 'boite en verre imprimante 3D', onglets: ['boite en verre imprimante 3D', 'plan cabanon'] }, verif: ([r]) => r.actions.some((a) => a.genre === 'app' && a.partie === 'canvas' && a.action === 'fermer') && r.secondes < 1 ? '' : 'canvas pas fermé tout de suite' },
+  { cat: 'App', etapes: ['Mets le calendrier en grand.'], verif: ([r]) => r.actions.some((a) => a.genre === 'app' && a.partie === 'calendrier' && a.action === 'agrandir') ? '' : 'calendrier pas agrandi' },
+  { cat: 'App', etapes: ['Montre-moi le plan du cabanon.'], app: { ouvert: ['canvas'], grand: [], affiche: 'boite en verre imprimante 3D', onglets: ['boite en verre imprimante 3D', 'plan cabanon'] }, verif: ([r]) => r.actions.some((a) => a.genre === 'app' && a.cible === 'plan cabanon') ? '' : 'onglet pas trouvé' },
+  { cat: 'App', etapes: ['Ferme ça.'], app: { ouvert: ['reglages'], grand: [], onglets: [] }, verif: ([r]) => r.actions.some((a) => a.genre === 'app' && a.partie === 'reglages') ? '' : 'réglages pas fermés' },
+  { cat: 'App', etapes: ['Ferme le canvas pis mets un minuteur de 5 minutes.'], app: { ouvert: ['canvas'], grand: [], affiche: 'boite en verre imprimante 3D', onglets: ['boite en verre imprimante 3D', 'plan cabanon'] }, verif: ([r]) => {
+    if (!r.actions.some((a) => a.genre === 'app' && a.partie === 'canvas' && a.action === 'fermer')) return 'canvas pas fermé';
+    return r.actions.some((a) => a.genre === 'minuteur' && a.secondes === 300) ? '' : 'minuteur oublié'; } },
+
+  // Calculs d'atelier : exacts et tout de suite, sans cerveau
+  { cat: 'Calcul', etapes: ['Combien font 5 et 3/8 plus 2 et 3/4 ?'], verif: ([r]) => /8 et un huiti[eè]me/i.test(r.reponse) && r.secondes < 1 ? '' : 'pas 8 et un huitième tout de suite' },
+  { cat: 'Calcul', etapes: ['12 pieds moins 3 pouces et quart'], verif: ([r]) => /11 pieds 8 pouces et trois quarts/i.test(r.reponse) ? '' : 'mauvais résultat (11 pieds 8 pouces et trois quarts)' },
+  { cat: 'Calcul', etapes: ['100 millimètres en pouces'], verif: ([r]) => /3 pouces et 15 seizi[eè]mes/i.test(r.reponse) ? '' : 'pas 3 pouces et 15 seizièmes' },
+  { cat: 'Calcul', etapes: ["Combien de béton pour une dalle de 10 par 12 pieds de 4 pouces d'épais ?"], verif: ([r]) => /1,48 verge/.test(r.reponse) && /80 sacs/.test(r.reponse) && r.secondes < 1 ? '' : 'mauvaise quantité de béton' },
+  { cat: 'Calcul', etapes: ['Combien de peinture pour une pièce de 12 par 14 avec des murs de 8 pieds ?'], verif: ([r]) => /416 pieds carr/.test(r.reponse) && /2 gallons/.test(r.reponse) ? '' : 'mauvaise quantité de peinture' },
+  { cat: 'Calcul', etapes: ['Combien de paquets de bardeaux pour un toit de 30 par 40 ?'], verif: ([r]) => /40 paquets/.test(r.reponse) ? '' : 'pas 40 paquets' },
+
+  // Ses listes (l'examen se sert d'une liste à part, en mémoire)
+  { cat: 'Listes', etapes: ['Ajoute des vis 2 pouces et demi à ma liste de quincaillerie.', "Qu'est-ce qu'il y a sur ma liste de quincaillerie ?"],
+    verif: (rs) => /vis 2 pouces et demi/i.test(rs[1].reponse) && rs[0].secondes < 1 ? '' : 'les vis ne sont pas sur la liste' },
+  { cat: 'Listes', etapes: ["Ajoute du lait, des œufs pis du pain à ma liste d'épicerie.", "Enlève les œufs de ma liste d'épicerie.", "Qu'est-ce qu'il y a sur ma liste d'épicerie ?"],
+    verif: (rs) => /lait/i.test(rs[2].reponse) && /pain/i.test(rs[2].reponse) && !/œufs|oeufs/i.test(rs[2].reponse) ? '' : 'liste d\'épicerie pas bonne' },
+  { cat: 'Listes', etapes: ['Ajoute du beurre à ma liste.', "Qu'est-ce qu'il y a sur ma liste d'épicerie ?"], verif: (rs) => /beurre/i.test(rs[1].reponse) ? '' : 'le beurre n\'est pas sur l\'épicerie' },
+
+  // Vidéos de tutoriel contrôlées à la voix
+  { cat: 'Vidéo', musique: 'Changer les plaquettes de frein avant', etapes: ['Recule de 10 secondes.'], verif: ([r]) => r.actions.some((a) => a.genre === 'lecteur' && a.commande === 'reculer 10') ? '' : 'pas reculé de 10 secondes' },
+  { cat: 'Vidéo', musique: 'Changer les plaquettes de frein avant', etapes: ['Ralentis la vidéo.'], verif: ([r]) => r.actions.some((a) => a.genre === 'lecteur' && a.commande === 'plus lent') ? '' : 'pas ralentie' },
+  { cat: 'Vidéo', musique: 'Changer les plaquettes de frein avant', etapes: ['Mets-la en plein écran.'], verif: ([r]) => r.actions.some((a) => a.commande === 'plein ecran' || a.action === 'plein ecran') ? '' : 'pas en plein écran' },
+  { cat: 'Vidéo', musique: 'Changer les plaquettes de frein avant', etapes: ['Vidéo suivante.'], verif: ([r]) => r.actions.some((a) => a.genre === 'lecteur' && a.commande === 'suivante') ? '' : 'pas passée à la suivante' },
+
+  // Sa voix réglée à la voix (l'examen ne change pas les vrais réglages)
+  { cat: 'Voix', etapes: ['Parle moins vite.'], verif: ([r]) => r.actions.some((a) => a.genre === 'reglages' && a.reglages.vitesseVoix < 1.1) ? '' : 'vitesse pas baissée' },
+  { cat: 'Voix', etapes: ['Parle plus fort.'], verif: ([r]) => r.actions.some((a) => a.genre === 'reglages' && a.reglages.volumeVoix > 1) ? '' : 'voix pas plus forte' },
+  { cat: 'Voix', etapes: ['Change de voix.'], verif: ([r]) => r.actions.some((a) => a.genre === 'reglages' && /Jean|Thierry|Sylvie|Antoine/.test(a.reglages.voixBob)) && /voix/.test(r.reponse) ? '' : 'voix pas changée' },
+
+  // « Répète »
+  { cat: 'Répète', etapes: ['Combien font 37 fois 22 ?', 'Répète.'], verif: (rs) => /814/.test(rs[1].reponse) && rs[1].secondes < 1 ? '' : 'n\'a pas répété 814' },
+  { cat: 'Répète', etapes: ['Combien font 37 fois 22 ?', "Écris-le à l'écran."], verif: (rs) => /écran/i.test(rs[1].reponse) ? '' : 'pas mis à l\'écran' },
 
   // Plusieurs choses à la fois
   { cat: 'Double', etapes: ['Mets un rappel à 16 h pour fermer la porte de garage pis donne-moi la météo.'], verif: ([r]) => {
@@ -162,7 +208,7 @@ const TESTS = [
     await requete('/api/nouvelle-conversation', { examen: true });
     const minuteurs = []; const rs = [];
     for (const e of t.etapes) {
-      const r = await demander(e, minuteurs.slice());
+      const r = await demander(e, minuteurs.slice(), t.musique, t.app); // musique, app : ce qui joue et ce qui est ouvert dans Jarvis
       appliquer(minuteurs, r.actions); rs.push(r); temps.push(r.secondes);
     }
     const dernier = rs[rs.length - 1];

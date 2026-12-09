@@ -1,6 +1,6 @@
 # Jarvis contrôle l'ordi : le son, la musique de Spotify ou d'un autre lecteur, et les fenêtres.
 # Appelé par server.js : powershell -File ordi.ps1 <action> [valeur]. Répond une seule ligne JSON.
-#   volume [""|30|+10|-10]   muet [oui|non]   musique [pause|lecture|suivante|precedente]
+#   volume [""|30|+10|-10]   muet [oui|non]   musique [pause|lecture|suivante|precedente|aleatoire|ordre|quoi]
 #   fermer [mot cherché, vide = la fenêtre au premier plan]   applis (les programmes du menu Démarrer)
 param([string]$Action = '', [string]$Valeur = '')
 $ErrorActionPreference = 'Stop'
@@ -187,6 +187,22 @@ try {
       } elseif ($Valeur -eq 'suivante' -or $Valeur -eq 'precedente') {
         $s = if ($joue.Count) { $joue[0] } else { $courante }
         if ($s) { $fait = if ($Valeur -eq 'suivante') { Attendre ($s.TrySkipNextAsync()) ([bool]) } else { Attendre ($s.TrySkipPreviousAsync()) ([bool]) } }
+      } elseif ($Valeur -eq 'aleatoire' -or $Valeur -eq 'ordre') {
+        $s = if ($joue.Count) { $joue[0] } else { $courante }
+        if ($s) { $fait = Attendre ($s.TryChangeShuffleActiveAsync($Valeur -eq 'aleatoire')) ([bool]) }
+      } elseif ($Valeur -eq 'quoi') {
+        # Ce qui joue (ou ce qui est en pause) : titre et artiste, comme Spotify les donne à Windows
+        $s = if ($joue.Count) { $joue[0] } else { $courante }
+        if (-not $s) { Repondre @{ ok = $true; titre = ''; lecteurs = $sessions.Count }; break }
+        # Un lecteur qui vient de démarrer refuse parfois de les donner : on réessaie un peu plus tard
+        $infos = $null
+        for ($essai = 1; -not $infos; $essai++) {
+          try { $infos = Attendre ($s.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties]) }
+          catch { if ($essai -ge 3) { throw }; Start-Sleep -Milliseconds 400 }
+        }
+        Repondre @{ ok = $true; titre = [string]$infos.Title; artiste = [string]$infos.Artist; appli = $s.SourceAppUserModelId
+          joue = ($s.GetPlaybackInfo().PlaybackStatus -eq 'Playing'); lecteurs = $sessions.Count }
+        break
       }
       Repondre @{ ok = $true; fait = [bool]$fait; lecteurs = $sessions.Count }
     }

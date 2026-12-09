@@ -880,7 +880,10 @@ function relancerFermetureAuto() {
   const s = cfg.reveilVocal ? (Number(cfg.fermetureAutoSec) || 0) : 0;
   // Micro coupé : on se parle entre nous, ça peut durer. La conversation reste ouverte au moins 10 minutes,
   // puis se ferme (micro rallumé, Jarvis attend « Hey Jarvis ») au cas où on aurait oublié de le rallumer.
-  const delai = microCoupe ? Math.max(s, 600) : s;
+  // Une vidéo attend en pause qu'on parle : s'il ne dit rien, elle repart vite (fausse alerte de « Hey Jarvis »)
+  let videoEnPause = false;
+  try { videoEnPause = lecteur.mode === 'grand' && lecteur.pauseParJarvis; } catch {} // lecteur est déclaré plus bas
+  const delai = microCoupe ? Math.max(s, 600) : videoEnPause ? Math.min(s, 10) : s;
   if (s > 0 && etat === 'ecoute') {
     minuterieFermeture = setTimeout(() => { if (etat === 'ecoute') fermerConversation(`${delai} s sans parler${microCoupe ? ' (micro coupé)' : ''}`); }, delai * 1000);
   }
@@ -943,21 +946,22 @@ function commandeMusiqueLocale(texte) {
   if (!musiqueActive()) return null;
   const t = normaliser(texte).replace(/\b(hey|he|eh|ok|jarvis|s il te plait|stp)\b/g, ' ').replace(/\s+/g, ' ').trim();
   if (!t || nbMots(t) > 7 || /\b(et|pis|puis|apres|ensuite)\b/.test(t)) return null; // une 2e demande : Claude s'en occupe
+  if (/\b(parle|parles|voix)\b/.test(t)) return null; // « parle plus fort » : sa voix, pas la musique
   // « Ferme Facebook » pendant la musique, c'est pour l'ordi : on arrête seulement si rien d'autre n'est nommé
   const autreChose = t.replace(/\b(arrete|arretes|stop|stoppe|ferme|fermes|coupe|coupes|eteins|enleve|ote|la|le|les|l|ca|ça|tout|musique|toune|chanson|video|youtube|son)\b/g, '').trim();
   if (/\b(arrete|arretes|stop|stoppe|ferme|fermes|coupe|coupes|eteins|enleve|ote)\b/.test(t) && !/\b(pas|minuteur|timer|rappel|alarme)\b/.test(t) && !autreChose) return 'arreter';
   if (/\b(pause|attends)\b/.test(t)) return 'pause';
+  const c = commandeDeLecteur(t); // « change de toune », « celle d'avant », « en aléatoire » (commandes-musique.js)
+  if (c) return c;
   if (/\b(reprends|continue|remets|repars|play)\b/.test(t)) return 'reprendre';
   if (/\b(plus fort|monte|augmente)\b/.test(t)) return 'plus fort';
   if (/\b(moins fort|baisse|diminue)\b/.test(t)) return 'moins fort';
-  if (/\b(suivante|prochaine|change|skip|next)\b/.test(t)) return 'suivante';
   return null;
 }
 function faireCommandeMusique(c, texte) {
   journal('musique.locale', { commande: c, texte });
   afficherLui(texte);
   if (c === 'arreter') arreterLecteur();
-  else if (c === 'suivante') { lecteur.i++; chargerVideo(); }
   else commandeLecteur(c);
   carillon(false);
   clearTimeout(minuterieFermeture);
@@ -1000,7 +1004,7 @@ async function poserQuestion(texte, { anticipee = false } = {}) {
       $('ligneBob').textContent = dit;
       $('ligneBob').classList.add('visible');
       majDebordeReponse();
-      direPhrase(ev.texte);
+      direPhrase(ev.texte, 'reponse', ev.vitesse);
     } else if (ev.type === 'fin') {
       if (ev.affichage) majEcran(ev.affichage);
       const r = $('activite').querySelector('.requete');
@@ -1023,7 +1027,8 @@ async function poserQuestion(texte, { anticipee = false } = {}) {
   try {
     const rep = await fetch('/api/demander', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ texte, minuteurs: minuteurs.filter((m) => !m.sonne) }), signal: controleur.signal
+      // musique : ce qui joue dans Jarvis, pour « c'est quoi qui joue ? ». app : ce qui est ouvert à l'écran.
+      body: JSON.stringify({ texte, minuteurs: minuteurs.filter((m) => !m.sonne), musique: titreEnCours(), app: etatApp() }), signal: controleur.signal
     });
     const lecteur = rep.body.getReader();
     const dec = new TextDecoder();
@@ -1048,8 +1053,9 @@ async function poserQuestion(texte, { anticipee = false } = {}) {
   finirParole();
   await attendreFinParole();
   if (maQuestion !== idQuestion || !(etat === 'parle' || etat === 'reflexion')) return;
-  // La musique joue : on ferme la conversation pour ne pas transcrire les paroles des chansons
-  if (fermerApres) {
+  // La musique joue : on ferme la conversation pour ne pas transcrire les paroles des chansons.
+  // Une vidéo mise en pause pendant qu'on parlait : elle repart.
+  if (fermerApres || lecteur.pauseParJarvis) {
     // Jarvis se met en pause sans oublier la conversation (le bouton la reprend)
     journal('veille', { raison: 'musique lancée' });
     clearTimeout(minuterieFermeture);
@@ -1098,9 +1104,11 @@ let fluxFini = true;
 let attenteFin = [];
 let reglagesParole = null;
 
+const forceVoix = () => Math.min(2, Math.max(0.2, Number(cfg && cfg.volumeVoix) || 1));
 function preparerSortie() {
   if (sortie || !audioCtx) return;
   const gain = audioCtx.createGain();
+  gain.gain.value = forceVoix();
   const analyseur = audioCtx.createAnalyser();
   analyseur.fftSize = 512;
   gain.connect(analyseur);
@@ -1157,12 +1165,12 @@ function sonDe(texte, r) {
 }
 
 // Ajoute une phrase : sa voix se prépare tout de suite, elle sera dite à son tour
-function direPhrase(texte, genre = 'reponse') {
+function direPhrase(texte, genre = 'reponse', vitesse = 0) {
   texte = nettoyerPourVoix(texte);
   if (!texte) return;
-  const r = reglagesParole || cfg;
+  const r = vitesse ? { ...(reglagesParole || cfg), vitesseVoix: vitesse } : reglagesParole || cfg;
   texteEnCours += ' ' + texte;
-  fileParole.push({ texte, genre, son: sonDe(texte, r), jeton: jetonParole });
+  fileParole.push({ texte, genre, son: sonDe(texte, r), jeton: jetonParole, reglages: r });
   if (!lectureEnCours) lireFile();
 }
 
@@ -1173,6 +1181,7 @@ async function lireFile() {
   while (fileParole.length && monJeton === jetonParole) {
     const item = fileParole.shift();
     const tampon = await item.son;
+    const reglagesItem = item.reglages || r;
     if (monJeton !== jetonParole) return;
     while (etat === 'reflexion' && performance.now() < silenceJusqua) {
       await new Promise((ok) => setTimeout(ok, 100));
@@ -1190,7 +1199,7 @@ async function lireFile() {
         src.start();
       });
     } else {
-      await direNavigateur(item.texte, r, monJeton);
+      await direNavigateur(item.texte, reglagesItem, monJeton);
     }
   }
   if (monJeton !== jetonParole) return;
@@ -1206,6 +1215,7 @@ function direNavigateur(texte, r, monJeton) {
     if (voixChoisie) u.voice = voixChoisie;
     u.lang = voixChoisie ? voixChoisie.lang : (cfg.langue || 'fr-CA');
     u.rate = Number(r.vitesseVoix) || 1;
+    u.volume = Math.min(1, forceVoix());
     u.onstart = () => { parleNiveau = 0.6; };
     u.onboundary = () => { parleNiveau = 0.75 + Math.random() * 0.25; };
     u.onend = () => { parleNiveau = 0; resolve(); };
@@ -1243,7 +1253,7 @@ function nettoyerPourVoix(t) {
     .replace(/`([^`]*)`/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/\[\s*GROS\s*\]/gi, '')
-    .replace(/\[\s*(MUSIQUE|VID[EÉ]O|LECTEUR|MINUTEUR|RAPPEL|ANNULER|RETENIR|OUBLIER|CALENDRIER|SON|OUVRIR|FERMER)[^\]]*\]/gi, '')
+    .replace(/\[\s*(MUSIQUE|VID[EÉ]O|LECTEUR|MINUTEUR|RAPPEL|ANNULER|RETENIR|OUBLIER|CALENDRIER|SON|OUVRIR|FERMER|APP|LISTE|VOIX)[^\]]*\]/gi, '')
     .replace(/[*_#>]+/g, '')
     .replace(/^\s*[-•]\s+/gm, '')
     .replace(/\n{2,}/g, '\n')
@@ -1271,12 +1281,12 @@ function baisserVolume() {
   if (!sortie || volumeBaisse) return;
   volumeBaisse = true;
   momentBaisse = performance.now();
-  sortie.gain.gain.setTargetAtTime(0.15, audioCtx.currentTime, 0.03);
+  sortie.gain.gain.setTargetAtTime(0.15 * forceVoix(), audioCtx.currentTime, 0.03);
 }
 function retablirVolume() {
   if (!sortie || !volumeBaisse) return;
   volumeBaisse = false;
-  sortie.gain.gain.setTargetAtTime(1, audioCtx.currentTime, 0.08);
+  sortie.gain.gain.setTargetAtTime(forceVoix(), audioCtx.currentTime, 0.08);
 }
 function surveillerInterruption(dt) {
   if (modeWhisper) return; // avec Whisper, c'est la détection de voix qui baisse le volume
@@ -1316,7 +1326,12 @@ speechSynthesis.onvoiceschanged = () => { if (cfg) { choisirVoix(); remplirVoix(
 // Musique et vidéos (YouTube) — le son baisse quand on parle à Jarvis
 // ---------------------------------------------------------------
 let fermerApres = false;
-const lecteur = { yt: null, pret: false, liste: [], i: 0, requete: '', volume: 70, applique: -1 };
+// mode : 'mini' pour la musique, qui enchaîne les tounes ; 'grand' pour une vidéo, qui s'arrête à la fin.
+// historique : les tounes jouées, pour « celle d'avant ». tour : celles déjà jouées depuis le début du tour (aléatoire).
+// ratees : les vidéos que YouTube refuse de jouer dans Jarvis.
+// pauseParJarvis : la vidéo s'est mise en pause parce qu'on parle à Jarvis ; elle repart quand il a fini.
+const lecteur = { yt: null, pret: false, liste: [], i: 0, requete: '', volume: 70, applique: -1,
+  mode: 'mini', aleatoire: false, historique: [], tour: new Set(), ratees: new Set(), pauseParJarvis: false, pauseA: 0 };
 let promesseApiYT = null;
 function chargerApiYT() {
   if (window.YT && window.YT.Player) return Promise.resolve();
@@ -1339,18 +1354,38 @@ function ouvrirSurYoutube(requete) {
 }
 async function jouerYoutube(ev) {
   lecteur.liste = ev.liste || [];
-  lecteur.i = 0;
   lecteur.requete = ev.requete || '';
+  lecteur.mode = ev.mode === 'grand' ? 'grand' : 'mini';
+  lecteur.aleatoire = !!ev.aleatoire;
+  lecteur.historique = []; lecteur.tour = new Set(); lecteur.ratees = new Set(); lecteur.pauseParJarvis = false;
+  lecteur.i = lecteur.aleatoire ? Math.floor(Math.random() * lecteur.liste.length) : 0;
   if (!lecteur.liste.length) return ouvrirSurYoutube(lecteur.requete);
-  $('lecteur').classList.toggle('grand', ev.mode === 'grand');
+  $('lecteur').classList.toggle('grand', lecteur.mode === 'grand');
   $('lecteurTitre').textContent = lecteur.requete;
   $('lecteur').hidden = false;
   try { await chargerApiYT(); } catch { arreterLecteur(); return ouvrirSurYoutube(lecteur.requete); }
   chargerVideo();
 }
+// La toune d'après : la suivante dans la liste, ou une pas encore jouée en aléatoire. Au bout, on recommence.
+// null : YouTube refuse de jouer toutes les vidéos de la liste.
+function indexSuivant() {
+  const jouables = lecteur.liste.map((v, k) => k).filter((k) => !lecteur.ratees.has(k));
+  if (!jouables.length) return null;
+  if (!lecteur.aleatoire) return jouables.find((k) => k > lecteur.i) ?? jouables[0];
+  let restantes = jouables.filter((k) => !lecteur.tour.has(k) && k !== lecteur.i);
+  if (!restantes.length) { // toutes jouées : un nouveau tour, sans reprendre tout de suite celle qui vient de jouer
+    lecteur.tour = new Set();
+    restantes = jouables.length > 1 ? jouables.filter((k) => k !== lecteur.i) : jouables;
+  }
+  return restantes[Math.floor(Math.random() * restantes.length)];
+}
+function allerA(i) {
+  if (i === null) { arreterLecteur(); return ouvrirSurYoutube(lecteur.requete); }
+  lecteur.i = i;
+  chargerVideo();
+}
 function chargerVideo() {
   const v = lecteur.liste[lecteur.i];
-  if (!v) { arreterLecteur(); return ouvrirSurYoutube(lecteur.requete); } // aucune ne se laisse intégrer
   $('lecteurTitre').textContent = v.titre || lecteur.requete;
   journal('youtube', { id: v.id, titre: v.titre, essai: lecteur.i });
   if (lecteur.yt && lecteur.pret) { lecteur.yt.loadVideoById(v.id); return; }
@@ -1360,34 +1395,99 @@ function chargerVideo() {
     playerVars: { autoplay: 1, rel: 0, playsinline: 1, origin: location.origin },
     events: {
       onReady: (e) => { lecteur.pret = true; lecteur.applique = -1; ajusterVolumeLecteur(); e.target.playVideo(); },
-      onError: () => { lecteur.i++; chargerVideo(); }, // vidéo qui refuse d'être intégrée : la suivante
-      onStateChange: (e) => { $('btnLecteurPause').textContent = e.data === 1 ? '⏸' : '▶'; },
+      // Vidéo qui refuse d'être jouée dans Jarvis : on passe à une autre
+      onError: () => { lecteur.ratees.add(lecteur.i); allerA(indexSuivant()); },
+      onStateChange: (e) => {
+        $('btnLecteurPause').textContent = e.data === YT.PlayerState.PLAYING ? '⏸' : '▶';
+        if (e.data === YT.PlayerState.PLAYING) {
+          if (lecteur.historique[lecteur.historique.length - 1] !== lecteur.i) lecteur.historique.push(lecteur.i);
+          lecteur.tour.add(lecteur.i);
+        }
+        if (e.data === YT.PlayerState.ENDED && lecteur.mode === 'mini') allerA(indexSuivant());
+      },
     },
   });
 }
+// « Celle d'avant » : la toune jouée juste avant ; s'il n'y en a pas, celle-ci recommence
+function tounePrecedente() {
+  if (lecteur.historique.length < 2) { if (lecteur.yt && lecteur.pret) lecteur.yt.seekTo(0, true); return; }
+  lecteur.historique.pop();
+  allerA(lecteur.historique[lecteur.historique.length - 1]);
+}
+function titreEnCours() {
+  const v = musiqueActive() && lecteur.liste[lecteur.i];
+  return v ? v.titre || lecteur.requete : '';
+}
 function arreterLecteur() {
   try { if (lecteur.yt) lecteur.yt.destroy(); } catch {}
-  lecteur.yt = null; lecteur.pret = false;
+  lecteur.yt = null; lecteur.pret = false; lecteur.pauseParJarvis = false;
   $('lecteur').hidden = true;
-  $('lecteur').classList.remove('grand');
+  $('lecteur').classList.remove('grand', 'plein');
   $('lecteurCorps').innerHTML = '<div id="lecteurVideo"></div>';
 }
 function ajusterVolumeLecteur() {
   if (window.jarvisRetire) return;
   if (!lecteur.yt || !lecteur.pret || !lecteur.yt.setVolume) return;
-  const occupe = etat === 'ecoute' || etat === 'reflexion' || etat === 'parle' || !!sourceCourante || lectureEnCours
-    || performance.now() < (reveil.baisseJusqua || 0);
+  const onLuiParle = etat === 'ecoute' || etat === 'reflexion' || etat === 'parle' || !!sourceCourante || lectureEnCours;
+  const occupe = onLuiParle || performance.now() < (reveil.baisseJusqua || 0);
+  if (lecteur.mode === 'grand') { // une vidéo : pause pendant qu'on parle à Jarvis (on ne manque rien), puis elle repart
+    let etatYT = -1;
+    try { etatYT = lecteur.yt.getPlayerState(); } catch {}
+    if (onLuiParle && (etatYT === YT.PlayerState.PLAYING || etatYT === YT.PlayerState.BUFFERING)) {
+      lecteur.pauseParJarvis = true;
+      lecteur.pauseA = performance.now();
+      try { lecteur.yt.pauseVideo(); } catch {}
+      if (etat === 'ecoute') relancerFermetureAuto();
+    } else if (!onLuiParle && lecteur.pauseParJarvis) {
+      // L'état du lecteur arrive en retard : juste après la pause, il dit encore « joue ».
+      // On relance jusqu'à ce qu'il joue vraiment.
+      if (etatYT === YT.PlayerState.ENDED || (etatYT === YT.PlayerState.PLAYING && performance.now() - lecteur.pauseA > 1000)) lecteur.pauseParJarvis = false;
+      else if (etatYT !== YT.PlayerState.PLAYING) { try { lecteur.yt.playVideo(); } catch {} }
+    }
+  }
   const v = occupe ? Math.min(12, lecteur.volume) : lecteur.volume;
   if (v !== lecteur.applique) { lecteur.applique = v; try { lecteur.yt.setVolume(v); } catch {} }
 }
 setInterval(ajusterVolumeLecteur, 300);
+const VITESSES_YT = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+const POUR_UNE_VIDEO = /^(reculer|avancer|debut|plus lent|plus vite|vitesse normale|plein ecran|quitter plein ecran)/;
 function commandeLecteur(c) {
-  if (!musiqueActive()) return commandeAutreLecteur(c);
+  if (!musiqueActive()) {
+    if (c === 'plein ecran' && ecranVisible) return PARTIES_APP.canvas.agrandir(); // pas de vidéo : le canvas
+    if (c === 'quitter plein ecran') return PARTIES_APP.canvas.reduire();
+    if (POUR_UNE_VIDEO.test(c)) return montrerEntendu('🎬 Aucune vidéo ne joue');
+    return commandeAutreLecteur(c === 'en arriere' ? 'precedente' : c);
+  }
   if (c === 'stop') return arreterLecteur();
-  if (c === 'suivante') { lecteur.i++; return chargerVideo(); }
-  if (c === 'precedente') { lecteur.i = Math.max(0, lecteur.i - 1); return chargerVideo(); }
+  if (c === 'en arriere') c = lecteur.mode === 'grand' ? 'reculer 10' : 'precedente'; // une vidéo recule ; la musique revient à la toune d'avant
+  if (c === 'plein ecran') { $('lecteur').classList.add('grand', 'plein'); return; }
+  if (c === 'quitter plein ecran') { $('lecteur').classList.remove('plein'); return; }
+  if (c === 'suivante') return allerA(indexSuivant());
+  if (c === 'precedente') return tounePrecedente();
   if (!lecteur.yt || !lecteur.pret) return;
-  if (c === 'pause') lecteur.yt.pauseVideo();
+  const deplacement = c.match(/^(reculer|avancer) (\d+)$/);
+  if (deplacement) {
+    const ici = lecteur.yt.getCurrentTime() || 0;
+    const ou = Math.max(0, ici + (deplacement[1] === 'reculer' ? -1 : 1) * Number(deplacement[2]));
+    lecteur.yt.seekTo(ou, true);
+    return montrerEntendu(`${deplacement[1] === 'reculer' ? '⏪' : '⏩'} ${deplacement[2]} secondes`);
+  }
+  if (c === 'debut') { lecteur.yt.seekTo(0, true); return montrerEntendu('⏮ Au début'); }
+  if (c === 'plus lent' || c === 'plus vite' || c === 'vitesse normale') {
+    const ici = VITESSES_YT.indexOf(lecteur.yt.getPlaybackRate()) >= 0 ? VITESSES_YT.indexOf(lecteur.yt.getPlaybackRate()) : 3;
+    const v = c === 'vitesse normale' ? 1 : VITESSES_YT[Math.min(VITESSES_YT.length - 1, Math.max(0, ici + (c === 'plus vite' ? 1 : -1)))];
+    lecteur.yt.setPlaybackRate(v);
+    return montrerEntendu(v === 1 ? '▶ Vitesse normale' : `${v < 1 ? '🐢' : '🐇'} Vitesse ${String(v).replace('.', ',')} ×`);
+  }
+  if (c === 'aleatoire' || c === 'ordre') {
+    lecteur.aleatoire = c === 'aleatoire';
+    lecteur.tour = new Set([lecteur.i]);
+    return montrerEntendu(lecteur.aleatoire ? '🔀 En aléatoire' : '➡️ Dans l\'ordre');
+  }
+  if (!lecteur.yt || !lecteur.pret) return;
+  if (c === 'pause') { lecteur.pauseParJarvis = false; lecteur.yt.pauseVideo(); } // il reste en pause après la réponse
+  // Une vidéo repart quand Jarvis a fini de parler (sinon elle couvrirait sa réponse)
+  else if (c === 'reprendre' && lecteur.mode === 'grand' && etat !== 'veille') lecteur.pauseParJarvis = true;
   else if (c === 'reprendre') lecteur.yt.playVideo();
   else if (c === 'plus fort') lecteur.volume = Math.min(100, lecteur.volume + 20);
   else if (c === 'moins fort') lecteur.volume = Math.max(10, lecteur.volume - 20);
@@ -1400,13 +1500,19 @@ async function commandeAutreLecteur(c) {
     const r = await fetch('/api/ordi/musique', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ commande: c }) }).then((x) => x.json());
     if (r.affiche) montrerEntendu(r.affiche);
+    else if (!r.fait && r.lecteurs && (c === 'aleatoire' || c === 'ordre')) montrerEntendu('🔀 Ce lecteur-là ne fait pas l\'aléatoire');
     else if (!r.fait) montrerEntendu('🎵 Rien ne joue sur l\'ordi');
+    else if (c === 'aleatoire' || c === 'ordre') montrerEntendu(c === 'aleatoire' ? '🔀 En aléatoire' : '➡️ Dans l\'ordre');
   } catch (e) {
     journal('musique.ordi.erreur', { commande: c, erreur: e.message });
   }
 }
 $('btnLecteurFermer').onclick = () => arreterLecteur();
-$('btnLecteurTaille').onclick = () => $('lecteur').classList.toggle('grand');
+$('btnLecteurTaille').onclick = () => { // en plein écran : revient à la vidéo en grand
+  if ($('lecteur').classList.contains('plein')) $('lecteur').classList.remove('plein');
+  else $('lecteur').classList.toggle('grand');
+};
+$('btnLecteurSuivante').onclick = () => commandeLecteur('suivante');
 $('btnLecteurPause').onclick = () => {
   if (!lecteur.yt || !lecteur.pret) return;
   if (lecteur.yt.getPlayerState() === 1) lecteur.yt.pauseVideo(); else lecteur.yt.playVideo();
@@ -1521,6 +1627,13 @@ function executerAction(ev) {
     if (ev.titre) montrerEntendu(`📅 ${ev.titre} : ${quandCourt(ev)}`);
   } else if (ev.genre === 'ordi' && ev.texte) {
     montrerEntendu(ev.texte);
+  } else if (ev.genre === 'app') {
+    actionApp(ev);
+  } else if (ev.genre === 'reglages' && ev.reglages) { // « parle moins vite », « change de voix » : dès la phrase suivante
+    const voixAvant = cfg.voixBob;
+    Object.assign(cfg, ev.reglages);
+    if (cfg.voixBob !== voixAvant) choisirVoix();
+    if (sortie && !volumeBaisse) sortie.gain.gain.setTargetAtTime(forceVoix(), audioCtx.currentTime, 0.05);
   }
 }
 
@@ -1649,8 +1762,8 @@ $('btnMemoire').onclick = () => {
   $('voileHistorique').hidden = true;
   afficherDansCanvas('memoire', 0, '/memoire?v=' + Date.now(), '🧠 Mémoire de Jarvis');
 };
-$('btnCanvas').onclick = async () => {
-  if (ecranVisible) return cacherEcran();
+// Le canvas rouvre ce qu'il montrait, sinon le dernier document de Jarvis
+async function ouvrirCanvas() {
   try {
     const a = await (await fetch('/api/ecran')).json();
     listeCanvas = a.liste || [];
@@ -1658,7 +1771,8 @@ $('btnCanvas').onclick = async () => {
     if (f) afficherDansCanvas(f);
     else avertir('Le canvas est vide. Demande à Jarvis de te montrer quelque chose.');
   } catch {}
-};
+}
+$('btnCanvas').onclick = () => (ecranVisible ? cacherEcran() : ouvrirCanvas());
 
 // ---------------------------------------------------------------
 // Calendrier (calendrier.html, ouvert dans le canvas)
@@ -1675,6 +1789,91 @@ function ouvrirCalendrier({ vue = '', date = '', id = '' } = {}) {
 }
 $('btnCalendrier').onclick = () => (ecranVisible && fichierAffiche === 'calendrier' ? cacherEcran() : ouvrirCalendrier());
 $('prochain').onclick = () => ouvrirCalendrier({ vue: 'liste' });
+
+// ---------------------------------------------------------------
+// Jarvis contrôle son app à la voix. Les parties et leurs noms sont dans commandes-app.js ;
+// ici, ce que fait chaque action. Une partie ajoutée là-bas a besoin de ses actions ici.
+// ---------------------------------------------------------------
+const pageDuCanvas = () => { try { return $('ecranCadre').contentWindow; } catch { return null; } };
+function defilerCanvas(vers) {
+  const w = pageDuCanvas();
+  if (!w) return;
+  const el = w.document.scrollingElement || w.document.documentElement;
+  const haut = vers === 'debut' ? 0 : vers === 'fin' ? el.scrollHeight : el.scrollTop + (vers === 'bas' ? 1 : -1) * w.innerHeight * 0.8;
+  w.scrollTo({ top: haut, behavior: 'smooth' });
+}
+function changerOnglet(pas) {
+  const ids = listeCanvas.map((it) => it.fichier);
+  if (!ids.length) return;
+  const i = ids.indexOf(fichierAffiche);
+  const f = ids[(i + pas + ids.length) % ids.length];
+  afficherDansCanvas(f, (listeCanvas.find((it) => it.fichier === f) || {}).date);
+}
+// Le calendrier déjà ouvert change de mois avec ses propres boutons ; fermé, il s'ouvre sur le bon mois
+function moisCalendrier(pas) {
+  if (ecranVisible && fichierAffiche === 'calendrier') {
+    const bouton = pageDuCanvas() && pageDuCanvas().document.getElementById(pas > 0 ? 'suivant' : pas < 0 ? 'precedent' : 'aujourdhui');
+    if (bouton) return bouton.click();
+  }
+  const d = new Date();
+  d.setDate(1); d.setMonth(d.getMonth() + pas);
+  ouvrirCalendrier({ vue: 'mois', date: pas ? jourTexte(d) : '' });
+}
+const ouvertDansCanvas = (f) => ecranVisible && fichierAffiche === f;
+const PARTIES_APP = {
+  canvas: {
+    ouvrir: () => { if (!ecranVisible) ouvrirCanvas(); },
+    fermer: cacherEcran,
+    agrandir: async () => { if (!ecranVisible) await ouvrirCanvas(); document.body.classList.add('canvas-plein'); },
+    reduire: () => document.body.classList.remove('canvas-plein'),
+    descendre: () => defilerCanvas('bas'),
+    monter: () => defilerCanvas('haut'),
+    debut: () => defilerCanvas('debut'),
+    fin: () => defilerCanvas('fin'),
+    'onglet suivant': () => changerOnglet(1),
+    'onglet precedent': () => changerOnglet(-1),
+    onglet: (ev) => {
+      const it = listeCanvas.find((x) => titreDe(x.fichier) === ev.cible) || listeCanvas.find((x) => normaliser(titreDe(x.fichier)).includes(normaliser(ev.cible || '')));
+      if (it) afficherDansCanvas(it.fichier, it.date);
+    },
+  },
+  calendrier: {
+    ouvrir: () => { if (!ouvertDansCanvas('calendrier')) ouvrirCalendrier(); },
+    fermer: () => { if (ouvertDansCanvas('calendrier')) cacherEcran(); },
+    agrandir: () => { if (!ouvertDansCanvas('calendrier')) ouvrirCalendrier(); document.body.classList.add('canvas-plein'); },
+    reduire: () => document.body.classList.remove('canvas-plein'),
+    'mois suivant': () => moisCalendrier(1),
+    'mois precedent': () => moisCalendrier(-1),
+    'aujourd hui': () => moisCalendrier(0),
+  },
+  historique: { ouvrir: ouvrirHistorique, fermer: () => ($('voileHistorique').hidden = true) },
+  memoire: { ouvrir: () => $('btnMemoire').click(), fermer: () => { if (ouvertDansCanvas('memoire')) cacherEcran(); } },
+  reglages: { ouvrir: () => { if ($('voile').hidden) $('btnReglages').click(); }, fermer: () => ($('voile').hidden = true) },
+  clavier: { ouvrir: () => { $('formTexte').hidden = false; $('champTexte').focus(); }, fermer: () => ($('formTexte').hidden = true) },
+  video: { fermer: arreterLecteur, agrandir: () => $('lecteur').classList.add('grand'), reduire: () => $('lecteur').classList.remove('grand', 'plein'),
+    'plein ecran': () => commandeLecteur('plein ecran') },
+  tout: { fermer: () => { for (const id of ['reglages', 'historique', 'clavier', 'canvas']) PARTIES_APP[id].fermer(); $('lecteur').classList.remove('grand'); } },
+};
+function actionApp(ev) {
+  const faire = PARTIES_APP[ev.partie] && PARTIES_APP[ev.partie][ev.action];
+  journal('app', { partie: ev.partie, action: ev.action, cible: ev.cible, connu: !!faire });
+  if (faire) faire(ev);
+}
+// Ce qui est ouvert à l'écran, envoyé avec chaque demande : Jarvis sait ce que « ça » veut dire
+function etatApp() {
+  const ouvert = [];
+  if (!$('voile').hidden) ouvert.push('reglages');
+  if (!$('voileHistorique').hidden) ouvert.push('historique');
+  if (!$('formTexte').hidden) ouvert.push('clavier');
+  if (ecranVisible) ouvert.push('canvas'); // le calendrier et la mémoire s'ouvrent dans le canvas
+  if (ecranVisible && ['calendrier', 'memoire'].includes(fichierAffiche)) ouvert.push(fichierAffiche);
+  if (musiqueActive()) ouvert.push('video');
+  const grand = [];
+  if (ecranVisible && document.body.classList.contains('canvas-plein')) grand.push('canvas');
+  if (musiqueActive() && $('lecteur').classList.contains('grand')) grand.push('video');
+  const affiche = ecranVisible ? (ongletSpecial ? ongletSpecial.titre : titreDe(fichierAffiche)) : '';
+  return { ouvert, grand, affiche, onglets: listeCanvas.map((it) => titreDe(it.fichier)) };
+}
 
 // « Aujourd'hui 14 h », « Demain », « Jeudi 9 h 30 »
 function quandCourt(e) {

@@ -39,7 +39,7 @@ fi
 date '+%Y-%m-%d %H:%M:%S' > VERSION.txt
 git add -A
 # Garde-fou : jamais de réglages, de mémoire ni de conversations sur GitHub
-PRIVES='(^|/)(config\.json|MEMOIRE\.md)$|bob/calendrier|bob/(conversations|souvenirs|documents|ecran|\.bob)/|(^|/)\.venv/|(^|/)voix/'
+PRIVES='(^|/)(config\.json|MEMOIRE\.md)$|bob/calendrier|bob/listes|bob/(conversations|souvenirs|documents|ecran|\.bob)/|(^|/)\.venv/|(^|/)voix/'
 if git ls-files | grep -Eiq "$PRIVES"; then
   echo "  ⚠ Des fichiers privés allaient être publiés. Publication annulée :"
   git ls-files | grep -Ei "$PRIVES" | sed 's/^/     /'

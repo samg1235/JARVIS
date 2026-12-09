@@ -14,6 +14,10 @@ const WS = path.join(ROOT, 'bob');                 // dossier de travail de l'IA
 const ECRAN = path.join(WS, 'ecran');              // ce qui s'affiche à l'écran
 const DOCS = path.join(WS, 'documents');           // diagrammes et notes sauvegardés
 const INTERNE = path.join(WS, '.bob');             // fichiers internes
+const { commandeDeLecteur } = require(path.join(PUBLIC, 'commandes-musique.js')); // aussi utilisé par la page
+const { calculAtelier } = require('./calculs.js');
+const { commandeListe, creerListes, listeDite, enumerer, resumeListes, listeEnPage, cleListe } = require('./listes.js');
+const { commandeApp, marqueApp, aideApp, partieEnAvant, PARTIES_IDS } = require(path.join(PUBLIC, 'commandes-app.js'));
 const CONVERSATIONS = path.join(WS, 'conversations'); // chaque conversation, en entier
 const MEMOIRE = path.join(WS, 'MEMOIRE.md');         // l'essentiel, que Jarvis a toujours en tête
 const SOUVENIRS = path.join(WS, 'souvenirs');        // une fiche par projet ou sujet (les détails)
@@ -91,6 +95,7 @@ const DEFAULT_CONFIG = {
   voixBob: 'edge:fr-CA-AntoineNeural', // « edge:<voix> », « piper:<voix>:<locuteur> » ou « navigateur »
   voix: '',                 // voix du navigateur si voixBob = navigateur (vide = auto)
   vitesseVoix: 1.1,
+  volumeVoix: 1,             // force de sa voix : 1 = normal, jusqu'à 2 (« parle plus fort »)
   fermetureAutoSec: 120,    // ferme la conversation après ce silence (0 = jamais)
   dossiers: [],             // dossiers que Jarvis peut consulter (chemins complets)
   modele: '',               // gros modèle ChatGPT (vide = modèle par défaut de Codex)
@@ -434,6 +439,9 @@ function reponseLocale(t, cfg) {
   const mots = t.split(/\s+/).length;
   // « Ferme YouTube » parle de l'onglet du navigateur (voir reponseOrdi), pas du lecteur de Jarvis
   const ongletYoutube = /\b(ouvre|ouvrir|ferme|fermer|quitte)\b/.test(t) && /\byoutube\b/.test(t) && !/\b(musique|video|toune|chanson)\b/.test(t);
+  // « Change de toune », « remets celle d'avant », « mets ça en aléatoire »
+  const commande = commandeDeLecteur(t);
+  if (commande) return { texte: '', actions: [{ genre: 'lecteur', commande }] };
   if (mots <= 8 && /\b(musique|video|youtube|toune|chanson)\b/.test(t) && !ongletYoutube) {
     const c = /\b(arrete|arreter|stop|stoppe|coupe|ferme|enleve)\b/.test(t) ? 'stop'
       : /\bpause\b/.test(t) ? 'pause'
@@ -445,13 +453,160 @@ function reponseLocale(t, cfg) {
     if (c) return { texte: '', actions: [{ genre: 'lecteur', commande: c }] };
   }
   if (/^(mets |met |mettre )?(sur )?pause$/.test(t)) return { texte: '', actions: [{ genre: 'lecteur', commande: 'pause' }] };
-  if (/\b(minuteur|minuterie|chrono|chronometre|timer)\b/.test(t)) {
+  // « Un minuteur de 5 minutes pis ferme le canvas » : deux demandes, le cerveau fait les deux
+  // (« 2 minutes et 30 secondes », « une heure et demie » restent un seul minuteur)
+  const autreDemande = /\b(pis|puis|ensuite|apres ca)\b|\bet (?!\d|demie?|quart|une?|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze|quinze|vingt|trente|quarante|cinquante)/.test(t);
+  if (/\b(minuteur|minuterie|chrono|chronometre|timer)\b/.test(t) && !autreDemande) {
     if (/\b(arrete|arreter|annule|annuler|enleve|stop|stoppe)\b/.test(t))
       return { texte: 'Minuteur annulé.', actions: [{ genre: 'minuteur', stop: true }] };
     const sec = dureeEnSecondes(t);
     if (sec >= 5) return { texte: `Minuteur de ${dureeTexte(sec)}, c'est parti.`, actions: [{ genre: 'minuteur', secondes: sec, libelle: '' }] };
   }
   return null;
+}
+
+// Montre une page dans le canvas (une liste, la dernière réponse). L'examen n'écrit rien.
+function afficherDansCanvas(fichier, contenu) {
+  if (modeExamen) return;
+  fs.mkdirSync(ECRAN, { recursive: true });
+  fs.writeFileSync(path.join(ECRAN, fichier), contenu, 'utf8');
+  fs.writeFileSync(path.join(ECRAN, 'AFFICHER.txt'), fichier, 'utf8');
+}
+
+// ---------------------------------------------------------------
+// Ses listes : « ajoute des vis à ma liste de quincaillerie », « qu'est-ce qu'il y a sur ma liste d'épicerie ? »
+// Sans nom de liste, s'il y en a plusieurs : le cerveau choisit ([LISTE: …]).
+// ---------------------------------------------------------------
+const listesGardees = creerListes(path.join(WS, 'listes.json'));
+let listesExamen = creerListes(null); // l'examen ne touche pas aux vraies listes ; vidées à chaque situation
+const lesListes = () => (modeExamen ? listesExamen : listesGardees);
+function montrerListe(liste) {
+  afficherDansCanvas(`liste-${cleListe(liste.nom).replace(/[^a-z0-9]+/g, '-')}.md`, listeEnPage(liste));
+}
+// Fait la demande et renvoie la phrase à dire ; null si la liste n'existe pas (le cerveau répond)
+function faireListe({ action, nom, choses }) {
+  const store = lesListes();
+  if (action === 'toutes') {
+    const l = store.toutes();
+    return l.length ? `Tes listes : ${enumerer(l.map((x) => x.nom))}.` : 'Tu n\'as pas encore de liste.';
+  }
+  if (action === 'ajouter') {
+    const r = store.ajouter(nom, choses);
+    if (!r) return null;
+    const dite = listeDite(r.liste.nom);
+    const deja = r.deja.length ? `${majuscule(enumerer(r.deja))} ${r.deja.length > 1 ? 'étaient' : 'était'} déjà sur ${dite}.` : '';
+    return r.ajoutees.length ? `C'est sur ${dite}.${deja ? ' ' + deja : ''}` : deja;
+  }
+  const l = store.trouver(nom);
+  if (!l) return null;
+  const dite = listeDite(l.nom);
+  if (action === 'lire') {
+    const c = l.choses.map((x) => x.texte);
+    if (!c.length) return `${majuscule(dite)} est vide.`;
+    return `Sur ${dite} : ${enumerer(c.slice(0, 15))}${c.length > 15 ? `, et ${c.length - 15} autres choses` : ''}.`;
+  }
+  if (action === 'enlever') {
+    const r = store.enlever(l.nom, choses);
+    const absentes = r.absentes.length ? `Je trouve pas ${enumerer(r.absentes)} sur ${dite}.` : '';
+    return r.enlevees.length ? `C'est enlevé de ${dite}.${absentes ? ' ' + absentes : ''}` : absentes;
+  }
+  if (action === 'vider') { store.vider(l.nom); return `C'est effacé : ${dite} est vide.`; }
+  if (action === 'montrer') { montrerListe(l); return `${majuscule(dite)} est à l'écran.`; }
+  return null;
+}
+function reponseListe(texte) {
+  const c = commandeListe(texte);
+  if (!c || (!c.nom && c.action !== 'toutes' && lesListes().toutes().length !== 1)) return null;
+  const dit = faireListe(c);
+  return dit ? { texte: dit } : null;
+}
+
+// ---------------------------------------------------------------
+// « Répète » : la dernière réponse, redite (plus lentement si on le demande) ou écrite dans le canvas
+// ---------------------------------------------------------------
+// { question, texte } ; l'examen garde la sienne pour ne pas effacer la vraie
+const dernieres = { vraie: null, examen: null };
+const REDIRE = '(?:repete|repetes|repeter|redis|redis le|redis ca|redis moi ca|repete moi ca|repete ca|repete le|repete ta reponse|repete donc|peux tu repeter|tu peux repeter|quoi|pardon|hein|comment|j ai pas compris|j ai pas entendu|j ai mal entendu|qu est ce que t as dit|qu est ce que tu as dit|t as dit quoi|tu as dit quoi|encore une fois)';
+function reponseRepete(t, cfg) {
+  t = t.replace(/\b(hey|ok|jarvis|s il te plait|s il vous plait|stp|svp)\b/g, ' ').replace(/\s+/g, ' ').trim();
+  const lent = new RegExp(`^${REDIRE}(?: ca| le| ta reponse)? (?:plus lentement|moins vite|tranquillement|lentement)$`).test(t);
+  const ecran = /^(?:ecris|ecris moi|affiche|affiche moi|montre|montre moi|mets)(?: ca| le| la| ta reponse| ce que tu (?:viens de dire|as dit))(?: a l ecran| sur l ecran| dans le canvas)$|^ecris(?: moi)? (?:ca|le|la|ta reponse)$|^(?:affiche|montre)(?: moi)? (?:ta reponse|ce que tu (?:viens de dire|as dit))$|^repete(?: ca| le)? (?:a l ecran|sur l ecran|dans le canvas)$/.test(t);
+  if (!lent && !ecran && !new RegExp(`^${REDIRE}(?: ca| ta reponse| la reponse| ce que tu as dit| ce que tu viens de dire| encore)?$`).test(t)) return null;
+  const derniereReponse = dernieres[modeExamen ? 'examen' : 'vraie'];
+  if (!derniereReponse) return { texte: 'J\'ai encore rien dit.' };
+  if (ecran) {
+    afficherDansCanvas('derniere-reponse.md', `# Ce que Jarvis a dit\n\n**Tu as demandé :** ${derniereReponse.question}\n\n${derniereReponse.texte}\n`);
+    return { texte: 'C\'est à l\'écran.', repete: true };
+  }
+  return { repete: true, texte: derniereReponse.texte, vitesse: lent ? Math.max(0.7, (Number(cfg.vitesseVoix) || 1) - 0.25) : undefined };
+}
+
+// ---------------------------------------------------------------
+// Sa voix réglée à la voix : « parle moins vite », « parle plus fort », « change de voix »
+// ---------------------------------------------------------------
+const VOIX = [
+  { id: 'edge:fr-CA-AntoineNeural', nom: 'Antoine', femme: false },
+  { id: 'edge:fr-CA-JeanNeural', nom: 'Jean', femme: false },
+  { id: 'edge:fr-CA-ThierryNeural', nom: 'Thierry', femme: false },
+  { id: 'edge:fr-CA-SylvieNeural', nom: 'Sylvie', femme: true },
+];
+const VITESSE_VOIX = { min: 0.7, max: 1.6, pas: 0.15 };
+const VOLUME_VOIX = { min: 0.4, max: 2, pas: 0.3 }; // 1 = normal ; au-dessus, la page amplifie sa voix
+// Renvoie { quoi: 'vitesse' | 'volume' | 'voix', sens, nom } ou null. t : texte normalisé.
+// sansLecteur : rien ne joue dans Jarvis, donc « ralentis » ou « plus vite » tout court parle de sa voix.
+function commandeVoix(t, sansLecteur) {
+  t = t.replace(/\b(hey|ok|jarvis|s il te plait|s il vous plait|stp|svp|merci)\b/g, ' ').replace(/\s+/g, ' ').trim()
+    .replace(/^(?:peux tu|tu peux|pourrais tu|essaie de|essaye de) /, '');
+  if (!t || t.split(' ').length > 10) return null;
+  if (sansLecteur && /^(?:ralentis|moins vite|plus lentement)(?: un peu)?$/.test(t)) return { quoi: 'vitesse', sens: -1 };
+  if (sansLecteur && /^(?:accelere|plus vite)(?: un peu)?$/.test(t)) return { quoi: 'vitesse', sens: 1 };
+  const PARLE = '(?:parle|parles|parler|jase)(?: un peu| encore| donc)?';
+  if (new RegExp(`^${PARLE} (?:moins vite|plus lentement|plus tranquillement|moins rapidement)$|^tu parles? (?:trop vite|vite en masse|trop rapidement|ben trop vite)$|^ralentis(?: un peu)? (?:ta voix|quand tu parles|ton debit)$|^ta voix (?:est|va) trop vite$`).test(t)) return { quoi: 'vitesse', sens: -1 };
+  if (new RegExp(`^${PARLE} (?:plus vite|plus rapidement)$|^tu parles? (?:trop lentement|trop lent|pas assez vite)$|^accelere(?: un peu)? (?:ta voix|quand tu parles|ton debit)$`).test(t)) return { quoi: 'vitesse', sens: 1 };
+  if (new RegExp(`^${PARLE} (?:a (?:ta )?vitesse normale|normalement|a vitesse normale)$|^(?:remets|reprends) ta vitesse normale$`).test(t)) return { quoi: 'vitesse', sens: 0 };
+  if (new RegExp(`^${PARLE} (?:plus fort|plus haut)$|^tu parles? (?:pas assez fort|trop bas|trop doucement)$|^(?:je t entends pas|je t entends mal)(?: bien| ben ben)?$|^monte ta voix$`).test(t)) return { quoi: 'volume', sens: 1 };
+  if (new RegExp(`^${PARLE} (?:moins fort|plus bas|moins haut)$|^tu parles? trop fort$|^baisse ta voix$`).test(t)) return { quoi: 'volume', sens: -1 };
+  const m = t.match(/^(?:change|changes|changer) (?:de|ta) voix(?: pour (?:une voix (?:de |d )|la voix (?:de |d )|celle (?:de |d ))?(\w+))?$|^(?:prends|mets|essaie|essaye|utilise|donne toi) (?:une )?(?:autre voix|voix (?:de |d )(\w+)|la voix (?:de |d )?(\w+))$|^(?:remets|reprends) (?:ta voix (normale|d avant|habituelle)|la voix (?:de |d )?(\w+))$/);
+  if (m) return { quoi: 'voix', nom: m[1] || m[2] || m[3] || m[5] || '', normale: !!m[4] };
+  return null;
+}
+async function reponseVoix(t, cfg, sansLecteur = false) {
+  const c = commandeVoix(t, sansLecteur);
+  if (!c) return null;
+  const avant = { vitesseVoix: Number(cfg.vitesseVoix) || 1, volumeVoix: Number(cfg.volumeVoix) || 1, voixBob: cfg.voixBob };
+  const apres = { ...avant };
+  const borne = (v, b) => Math.round(Math.min(b.max, Math.max(b.min, v)) * 100) / 100;
+  let texte;
+  if (c.quoi === 'vitesse') {
+    apres.vitesseVoix = c.sens ? borne(avant.vitesseVoix + c.sens * VITESSE_VOIX.pas, VITESSE_VOIX) : DEFAULT_CONFIG.vitesseVoix;
+    texte = apres.vitesseVoix === avant.vitesseVoix
+      ? (c.sens < 0 ? 'Je parle déjà le plus lentement possible.' : c.sens > 0 ? 'Je parle déjà le plus vite possible.' : 'Je parle déjà à ma vitesse normale.')
+      : (c.sens < 0 ? 'Correct, je parle moins vite.' : c.sens > 0 ? 'Correct, je parle plus vite.' : 'Je reprends ma vitesse normale.');
+  } else if (c.quoi === 'volume') {
+    apres.volumeVoix = borne(avant.volumeVoix + c.sens * VOLUME_VOIX.pas, VOLUME_VOIX);
+    if (apres.volumeVoix !== avant.volumeVoix) texte = c.sens > 0 ? 'Correct, je parle plus fort.' : 'Correct, je parle moins fort.';
+    else if (c.sens < 0) texte = 'Je parle déjà le moins fort possible.';
+    else { // déjà au plus fort : le son de l'ordi monte
+      const r = await reglerSon('+10');
+      texte = r.texte.startsWith('Son à') ? `Je suis déjà au plus fort, alors j'ai monté le son de l'ordi. ${r.texte}` : 'Je suis déjà au plus fort.';
+    }
+  } else {
+    const ici = VOIX.findIndex((v) => v.id === avant.voixBob);
+    const choix = c.normale ? VOIX.find((v) => v.id === DEFAULT_CONFIG.voixBob)
+      : /^(femme|fille|madame)$/.test(c.nom) ? VOIX.find((v) => v.femme)
+        : /^(homme|gars|monsieur)$/.test(c.nom) ? VOIX.find((v, k) => !v.femme && k !== ici)
+          : c.nom ? VOIX.find((v) => simple(v.nom) === simple(c.nom))
+            : VOIX[(ici + 1) % VOIX.length];
+    if (!choix) return { texte: `Je connais pas la voix ${c.nom}. J'ai Antoine, Jean, Thierry et Sylvie.` };
+    apres.voixBob = choix.id;
+    texte = choix.id === avant.voixBob ? `C'est déjà la voix de ${choix.nom}.` : `Voici ma nouvelle voix : c'est ${choix.nom}.`;
+  }
+  journal('voix.reglage', { demande: c, avant, apres });
+  if (!modeExamen) {
+    ecrireConfig({ ...lireConfig(), ...apres });
+    if (apres.voixBob !== avant.voixBob || apres.vitesseVoix !== avant.vitesseVoix) prechauffer();
+  }
+  return { texte, actions: [{ genre: 'reglages', reglages: apres }] };
 }
 
 // =====================================================================
@@ -463,6 +618,8 @@ function ordi(action, valeur = '') {
   if (!IS_WIN) return Promise.resolve({ ok: false, erreur: 'seulement sur Windows' });
   // L'examen (outils/examen.js) ne touche pas à l'ordi : il fait comme si tout avait marché, à partir de 50 %
   if (modeExamen && action !== 'applis') {
+    // « Ferme ça » : on vient de parler à Jarvis, c'est lui qui est devant
+    if (action === 'fermer' && !valeur) return Promise.resolve({ ok: false, erreur: 'jarvis' });
     const m = /^([+-]?)(\d{1,3})$/.exec(valeur);
     const volume = !m ? 50 : m[1] === '+' ? 50 + Number(m[2]) : m[1] === '-' ? 50 - Number(m[2]) : Number(m[2]);
     return Promise.resolve({ ok: true, volume, muet: action === 'muet' && valeur !== 'non', fait: true, comment: 'examen' });
@@ -585,10 +742,13 @@ async function ouvrirSurOrdi(demande) {
 }
 
 const FENETRE_DEVANT = /^(ca|cela|ceci|la|le|tout ca|cette fenetre|la fenetre|cette page|la page|l onglet|cet onglet|ce site|ce programme|cette application|cette appli)?$/;
-async function fermerSurOrdi(cible) {
+// etatApp : ce qui est ouvert dans Jarvis (donné par la page), pour « ferme ça » quand Jarvis est devant
+async function fermerSurOrdi(cible, etatApp = {}) {
   let r, nom = '';
   if (FENETRE_DEVANT.test(cible)) {
     r = await ordi('fermer', '');
+    const partie = !r.ok && r.erreur === 'jarvis' && partieEnAvant(etatApp);
+    if (partie) return { texte: '', actions: [{ genre: 'app', partie, action: 'fermer' }] };
     // Jarvis est devant (on vient de lui parler) : « ça », c'est ce qu'il vient d'ouvrir
     if (!r.ok && (r.erreur === 'jarvis' || r.erreur === 'introuvable') && dernierOuvert) {
       nom = dernierOuvert.nom;
@@ -620,7 +780,7 @@ function cibleDe(reste) {
 const A_JARVIS = /^(calendrier|agenda|canvas|ecran|plans?|documents?|fichiers?|notes?|dossiers?|musique|videos?|lecteur|minuteurs?|rappels?|reglages|historique|conversation|memoire|porte|portes|lumieres?)\b/;
 
 // Le son, ouvrir et fermer : tout de suite, sans modèle. null = Claude s'en occupe.
-async function reponseOrdi(t) {
+async function reponseOrdi(t, etatApp) {
   if (!IS_WIN) return null;
   t = t.replace(/\b(hey|ok|jarvis|s il te plait|s il vous plait|stp|svp)\b/g, ' ').replace(/\s+/g, ' ').trim();
   if (!t || t.split(' ').length > 12 || /\b(et|pis|puis|apres|ensuite)\b/.test(t)) return null; // deux demandes : Claude fait les deux
@@ -660,7 +820,7 @@ async function reponseOrdi(t) {
   if (ferme) {
     const cible = cibleDe(ferme[1]);
     if (A_JARVIS.test(cible)) return null;
-    return fermerSurOrdi(cible);
+    return fermerSurOrdi(cible, etatApp);
   }
   return null;
 }
@@ -793,33 +953,99 @@ async function infosPour(t, cfg) {
 }
 
 // Recherche YouTube directe (sans clé ni modèle) : les premières vidéos trouvées
-async function chercherYoutube(q) {
-  const url = 'https://www.youtube.com/results?hl=fr&gl=CA&search_query=' + encodeURIComponent(q);
+// Les vidéos d'une page de résultats : identifiant, titre et durée en secondes (null pour un direct).
+// seulementVideos : le filtre « Vidéos » de YouTube, sans les listes de lecture ni les Shorts (20 vidéos au lieu d'une quinzaine)
+async function videosYoutube(q, { seulementVideos = false } = {}) {
+  const url = 'https://www.youtube.com/results?hl=fr&gl=CA&search_query=' + encodeURIComponent(q) + (seulementVideos ? '&sp=EgIQAQ%253D%253D' : '');
   const r = await fetch(url, {
     headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
       'Accept-Language': 'fr-CA,fr;q=0.9,en;q=0.8' },
     signal: AbortSignal.timeout(8000),
   });
   const html = await r.text();
-  const liste = [], vus = new Set();
-  const re = /"videoRenderer":\{"videoId":"([\w-]{11})"/g;
-  let m;
-  while ((m = re.exec(html)) && liste.length < 6) {
-    if (vus.has(m[1])) continue;
-    vus.add(m[1]);
-    const t = html.slice(m.index, m.index + 4000).match(/"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/);
+  const debuts = [...html.matchAll(/"videoRenderer":\{"videoId":"([\w-]{11})"/g)];
+  const videos = debuts.map((m, k) => {
+    const bout = html.slice(m.index, k + 1 < debuts.length ? debuts[k + 1].index : html.length);
+    const t = bout.match(/"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/);
+    const d = bout.match(/"lengthText":\{.{0,200}?"simpleText":"([\d:]+)"/);
     let titre = '';
     try { titre = t ? JSON.parse('"' + t[1] + '"') : ''; } catch {}
-    liste.push({ id: m[1], titre });
-  }
+    return { id: m[1], titre, duree: d ? d[1].split(':').reduce((s, x) => s * 60 + Number(x), 0) : null };
+  });
   // Format de page différent : n'importe quel identifiant de vidéo
-  if (!liste.length) {
-    for (const x of html.matchAll(/"videoId":"([\w-]{11})"/g)) {
-      if (!vus.has(x[1])) { vus.add(x[1]); liste.push({ id: x[1], titre: '' }); }
-      if (liste.length >= 6) break;
-    }
+  if (!videos.length) for (const x of html.matchAll(/"videoId":"([\w-]{11})"/g)) videos.push({ id: x[1], titre: '', duree: null });
+  const vus = new Set();
+  return videos.filter((v) => !vus.has(v.id) && vus.add(v.id));
+}
+// Une même toune en clip, en paroles ou en spectacle : on la garde une fois
+const pareille = (titre) => titre.toLowerCase().replace(/[([][^)\]]*[)\]]/g, '').replace(/[^a-z0-9]+/g, '');
+
+// La musique enchaîne les tounes : on garde de vraies tounes (1 min 30 à 10 min), pas des compilations d'une heure.
+// Pour un genre (« rock »), la recherche donne surtout des compilations : une 2e recherche de clips officiels complète.
+async function chercherYoutube(q, { musique = false } = {}) {
+  if (!musique) return (await videosYoutube(q)).slice(0, 6);
+  const estToune = (v) => v.duree >= 90 && v.duree <= 600;
+  let videos = await videosYoutube(q, { seulementVideos: true });
+  if (videos.filter(estToune).length < 12) {
+    const encore = await videosYoutube(q + ' official music video', { seulementVideos: true }).catch(() => []);
+    const ids = new Set(videos.map((v) => v.id));
+    videos = videos.concat(encore.filter((v) => !ids.has(v.id)));
   }
-  return liste;
+  const vues = new Set();
+  const tounes = videos.filter(estToune).filter((v) => !vues.has(pareille(v.titre)) && vues.add(pareille(v.titre)));
+  return tounes.length >= 3 ? tounes.slice(0, 30) : videos.slice(0, 10); // musique d'ambiance : les longues vidéos sont correctes
+}
+
+// Le titre d'une toune, dit à voix haute : « AC/DC - Thunderstruck (Official Video) » → « Thunderstruck, d'AC/DC »
+function titreParle(titre, artiste = '') {
+  const morceaux = String(titre || '').replace(/[([【][^)\]】]*[)\]】]/g, ' ').replace(/\s*[|•].*$/, '')
+    .split(/\s+[-–—:]\s+|:\s+/).map((x) => x.replace(/["“”«»]/g, '').replace(/\s+/g, ' ').trim())
+    .filter((x) => x && !/^(official|officiel|clip|video|vidéo|lyrics?|paroles|audio|live|remaster)/i.test(x));
+  // TITRE EN MAJUSCULES → Titre En Majuscules (sinon la voix l'épelle parfois)
+  const casse = (s) => (s === s.toUpperCase() && /\p{Lu}{4}/u.test(s) ? s.toLowerCase().replace(/(^|[\s'-])(\p{L})/gu, (x, a, b) => a + b.toUpperCase()) : s);
+  const chanson = casse(morceaux.length > 1 ? morceaux.slice(1).join(', ') : morceaux[0] || '');
+  const qui = casse(morceaux.length > 1 ? morceaux[0] : String(artiste || '').trim());
+  if (!chanson) return '';
+  if (!qui) return chanson;
+  const de = /^les\s/i.test(qui) ? 'des ' + qui.slice(4) : /^le\s/i.test(qui) ? 'du ' + qui.slice(3)
+    : /^[aeiouyéèêàâîô]/i.test(qui) ? 'd\'' + qui : 'de ' + qui;
+  return `${chanson}, ${de}`;
+}
+
+// « C'est quoi qui joue ? », « c'est qui qui chante ? », « c'est quoi le nom de la toune ? »
+function demandeCeQuiJoue(t) {
+  t = t.trim();
+  return t.split(' ').length <= 9 && /\b(quoi|quel|quelle|qui|nom|titre)\b/.test(t) &&
+    /\b(joue|jouait|toune|chanson|chante|chantait|chanteur|chanteuse|groupe|band|artiste|musique|titre)\b/.test(t) &&
+    /\b(joue|jouait|ca|toune|chanson|chante|chantait|chanteur|chanteuse|groupe|band|artiste|musique|titre|presentement|en ce moment|la)$/.test(t) &&
+    !/\b(mets|met|mettre|fais jouer|joue moi|peux tu jouer)\b/.test(t);
+}
+// Ce que la page dit être ouvert à l'écran : seulement des parties connues et des titres d'onglets courts
+function etatAppValide(app) {
+  if (!app || typeof app !== 'object') return {};
+  const ids = (l) => (Array.isArray(l) ? l.filter((x) => PARTIES_IDS.includes(x)) : []);
+  const textes = (l) => (Array.isArray(l) ? l.filter((x) => typeof x === 'string').slice(0, 30).map((x) => x.replace(/\s+/g, ' ').trim().slice(0, 80)) : []);
+  return { ouvert: ids(app.ouvert), grand: ids(app.grand), affiche: textes([app.affiche])[0] || '', onglets: textes(app.onglets) };
+}
+// Pour les cerveaux : « À l'écran de Jarvis : le canvas (onglet « plan cabanon »), en grand »
+function ecranDeJarvis(app) {
+  if (!app || !app.ouvert || !app.ouvert.length) return '';
+  // Le calendrier et la mémoire s'ouvrent dans le canvas : on nomme ce qui s'y trouve
+  const parties = app.ouvert.filter((id) => id !== 'canvas' || !app.ouvert.some((x) => x === 'calendrier' || x === 'memoire'));
+  const dansLeCanvas = (id) => ['canvas', 'calendrier', 'memoire'].includes(id);
+  const quoi = parties.map((id) => (id === 'canvas' && app.affiche ? `canvas (onglet « ${app.affiche} »)` : id)
+    + (app.grand.includes(dansLeCanvas(id) ? 'canvas' : id) ? ' en grand' : ''));
+  const onglets = app.onglets.length > 1 ? ` Onglets du canvas : ${app.onglets.map((o) => `« ${o} »`).join(', ')}.` : '';
+  return `À l'écran de Jarvis, ouvert en ce moment : ${quoi.join(', ')}.${onglets}`;
+}
+
+// enCours : le titre de ce qui joue dans le lecteur de Jarvis (donné par la page) ; sinon, on demande à Windows
+async function reponseCeQuiJoue(t, enCours) {
+  if (!demandeCeQuiJoue(t)) return null;
+  if (enCours) return { texte: `C'est ${titreParle(enCours) || enCours}.` };
+  const r = await ordi('musique', 'quoi');
+  if (r.ok && r.titre) return { texte: `C'est ${titreParle(r.titre, r.artiste) || r.titre}${r.joue ? '' : ', en pause'}.` };
+  return { texte: 'Rien ne joue en ce moment.' };
 }
 
 // Ouvre une page dans le navigateur de l'ordinateur (secours quand YouTube refuse le lecteur intégré)
@@ -832,7 +1058,8 @@ function ouvrirNavigateur(url) {
 }
 
 // Les modèles demandent des actions avec des marques : [MUSIQUE: ...] [VIDEO: ...] [LECTEUR: ...]
-// [MINUTEUR: ...] [RAPPEL: ...] [RETENIR: ...] [OUBLIER: ...] [CALENDRIER: ...] [SON: ...] [OUVRIR: ...] [FERMER: ...].
+// [MINUTEUR: ...] [RAPPEL: ...] [RETENIR: ...] [OUBLIER: ...] [CALENDRIER: ...] [SON: ...] [OUVRIR: ...] [FERMER: ...] [APP: ...]
+// [LISTE: ...] [VOIX: ...].
 // Elles sont retirées de ce qui est dit, puis faites ici ou envoyées à la page.
 class FiltreActions {
   constructor(sortie, finSortie, surAction) {
@@ -853,7 +1080,7 @@ class FiltreActions {
       const marque = this.tampon.slice(0, j + 1);
       this.tampon = this.tampon.slice(j + 1);
       if (/^\[\s*GROS\s*\]$/i.test(marque)) continue; // passage au gros cerveau : jamais lu à voix haute
-      const m = marque.match(/^\[\s*(MUSIQUE|VID[EÉ]O|LECTEUR|MINUTEUR|RAPPEL|ANNULER|RETENIR|OUBLIER|CALENDRIER|SON|OUVRIR|FERMER)\s*:\s*([^\]]*)\]$/i);
+      const m = marque.match(/^\[\s*(MUSIQUE|VID[EÉ]O|LECTEUR|MINUTEUR|RAPPEL|ANNULER|RETENIR|OUBLIER|CALENDRIER|SON|OUVRIR|FERMER|APP|LISTE|VOIX)\s*:\s*([^\]]*)\]$/i);
       if (m) {
         const p = this.surAction(m[1].toUpperCase().replace('É', 'E'), m[2].trim());
         if (p) this.promesses.push(p);
@@ -920,16 +1147,23 @@ function actionCalendrier(contenu, emettre, texteLui) {
 function actionDepuisMarque(genre, contenu, emettre, texteLui = '') {
   const normal = contenu.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
   if (genre === 'MUSIQUE' || genre === 'VIDEO') {
-    if (!contenu) return null;
-    return chercherYoutube(contenu)
-      .then((liste) => emettre({ type: 'action', genre: 'youtube', mode: genre === 'VIDEO' ? 'grand' : 'mini', requete: contenu, liste }))
-      .catch((e) => {
-        console.log('[youtube] recherche impossible :', e.message);
-        emettre({ type: 'action', genre: 'youtube', mode: genre === 'VIDEO' ? 'grand' : 'mini', requete: contenu, liste: [] });
-      });
+    // [MUSIQUE: rock | aléatoire] ; l'aléatoire compte aussi s'il l'a dit et que Claude l'a oublié
+    const requete = contenu.split('|')[0].trim();
+    if (!requete) return null;
+    const musique = genre === 'MUSIQUE';
+    const options = normal.split('|').slice(1).join(' ');
+    const lui = texteLui.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+    const aleatoire = musique && /aleatoire|hasard|shuffle|melang/.test(options + ' ' + lui);
+    const envoyer = (liste) => emettre({ type: 'action', genre: 'youtube', mode: musique ? 'mini' : 'grand', requete, liste, aleatoire });
+    return chercherYoutube(requete, { musique })
+      .then(envoyer)
+      .catch((e) => { console.log('[youtube] recherche impossible :', e.message); envoyer([]); });
   }
   if (genre === 'LECTEUR') {
-    const c = /stop|arret|ferme|coupe/.test(normal) ? 'stop' : /pause/.test(normal) ? 'pause'
+    const c = commandeDeLecteur(normal.replace(/[^a-z0-9]+/g, ' ')) // « recule 10 secondes », « plein écran »…
+      || /aleatoire|hasard|shuffle|melang/.test(normal) ? (/arret|enleve|pas|plus|desactiv|ordre/.test(normal) ? 'ordre' : 'aleatoire')
+      : /ordre/.test(normal) ? 'ordre'
+      : /stop|arret|ferme|coupe/.test(normal) ? 'stop' : /pause/.test(normal) ? 'pause'
       : /repr|repar|play|continu/.test(normal) ? 'reprendre' : /suiv|prochain|next/.test(normal) ? 'suivante'
       : /preced|avant/.test(normal) ? 'precedente' : /plus fort|monte/.test(normal) ? 'plus fort'
       : /moins fort|baisse/.test(normal) ? 'moins fort' : null;
@@ -957,6 +1191,28 @@ function actionDepuisMarque(genre, contenu, emettre, texteLui = '') {
     return null;
   }
   if (genre === 'CALENDRIER') return actionCalendrier(contenu, emettre, texteLui);
+  if (genre === 'LISTE') { // [LISTE: ajouter | quincaillerie | vis 2 pouces ; clous]
+    const [quoi, nom, ...reste] = contenu.split('|').map((x) => x.trim());
+    const action = { ajoute: 'ajouter', enleve: 'enlever', retire: 'enlever', vide: 'vider', efface: 'vider', montre: 'montrer', affiche: 'montrer', lis: 'lire' }[
+      Object.keys({ ajoute: 1, enleve: 1, retire: 1, vide: 1, efface: 1, montre: 1, affiche: 1, lis: 1 }).find((k) => simple(quoi).startsWith(k))] || null;
+    const choses = reste.join('|').split(/\s*[;|]\s*/).map((x) => x.trim()).filter(Boolean).map(majuscule);
+    if (action && nom && action !== 'lire') faireListe({ action, nom, choses });
+    else console.log('[liste] marque pas comprise :', contenu);
+    return null;
+  }
+  if (genre === 'VOIX') { // [VOIX: moins vite] : comme si on l'avait dit
+    const v = normal.replace(/[^a-z0-9]+/g, ' ').trim();
+    const phrase = /^(?:vitesse )?normale?$/.test(v) ? 'parle normalement' : /^(?:moins|plus) (?:vite|fort|lentement)$|^plus bas$/.test(v) ? `parle ${v}`
+      : /^(?:change|changer|autre|suivante)/.test(v) ? 'change de voix' : `change de voix pour ${v.replace(/^(?:la )?voix (?:de |d )?/, '')}`;
+    reponseVoix(phrase, lireConfig()).then((r) => { for (const a of (r && r.actions) || []) emettre({ type: 'action', ...a }); });
+    return null;
+  }
+  if (genre === 'APP') { // [APP: canvas | fermer] : la page le fait (commandes-app.js)
+    const a = marqueApp(normal);
+    if (a) emettre({ type: 'action', genre: 'app', ...a });
+    else console.log('[app] marque pas comprise :', contenu);
+    return null;
+  }
   // L'ordi : Claude a déjà dit sa phrase ; on montre le résultat, ou on dit ce qui n'a pas marché
   if (genre === 'SON') {
     const c = normal.replace(/pour ?cent|%|\s/g, '');
@@ -1011,10 +1267,10 @@ class ClaudeChaud {
       '--model', cfg.modeleClaudeRapide || 'haiku',
       '--tools', vide, '--strict-mcp-config', '--disable-slash-commands', '--no-chrome',
       '--system-prompt-file', path.join('.bob', 'rapide-systeme.md')];
-    // Le cerveau rapide reçoit ses règles + la mémoire à jour
+    // Le cerveau rapide reçoit ses règles, ce qu'il contrôle dans l'app (commandes-app.js) et la mémoire à jour
     try {
       fs.writeFileSync(path.join(INTERNE, 'rapide-systeme.md'),
-        fs.readFileSync(path.join(WS, 'RAPIDE.md'), 'utf8') +
+        fs.readFileSync(path.join(WS, 'RAPIDE.md'), 'utf8') + '\n\n' + aideApp() + ' (tu le fais toi-même, pas besoin de [GROS])' +
         '\n\nCE QUE TU SAIS DÉJÀ (ta mémoire des conversations passées — utilise-la, sans la réciter) :\n' + lireMemoire(), 'utf8');
     } catch {}
     if (this.avecEffort) args.push('--effort', 'low');
@@ -1031,7 +1287,9 @@ class ClaudeChaud {
     p.stdin.on('error', () => {});
     p.on('error', () => {});
     p.on('close', () => {
-      if (this.proc === p) this.proc = null;
+      // Un processus arrêté exprès se ferme parfois après que le nouveau a reçu une question : elle est au nouveau
+      if (this.proc !== p) return;
+      this.proc = null;
       for (const t of this.tours) t.fin({ ok: false, erreur: classerErreur(erreurs) });
       this.tours = [];
       if (this.arretVoulu) return;
@@ -1047,6 +1305,8 @@ class ClaudeChaud {
     this.arretVoulu = true;
     if (this.proc) tuerProc(this.proc);
     this.proc = null;
+    for (const t of this.tours) t.fin({ ok: false, erreur: 'pas-pret' }); // le gros cerveau prend la relève
+    this.tours = [];
   }
   redemarrer() { this.arreter(); setTimeout(() => this.demarrer(), 200); }
 
@@ -1521,10 +1781,12 @@ function nomFichierConversation(titre) {
 }
 
 let modeExamen = false; // l'examen (outils/examen.js) ne laisse aucune trace
-function noterEchange(lui, bob) {
+function noterEchange(lui, bob, repete = false) {
   bob = String(bob).replace(/\[\s*OUBLIER\s*:[^\]]*\]/gi, '[OUBLIER]'); // ce qu'il faut oublier ne s'écrit nulle part
   historique.push({ lui, bob });
   if (historique.length > 40) historique = historique.slice(-40);
+  const dit = String(bob).replace(/\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (dit && dit !== '(fait)' && !repete) dernieres[modeExamen ? 'examen' : 'vraie'] = { question: lui, texte: dit }; // pour « répète »
   if (modeExamen) return;
   const cfg = lireConfig();
   try {
@@ -1777,25 +2039,34 @@ async function traiterDemande(texte, demande, emettre) {
   const texteNormal = texte.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ');
 
   // ---- 0. Heure, date, minuteur, musique, son de l'ordi, ouvrir et fermer : réponse instantanée ----
-  const locale = reponseLocale(texteNormal, cfg) || await reponseOrdi(texteNormal);
+  const app = commandeApp(texteNormal, demande.app); // ouvrir, fermer, agrandir… le canvas, le calendrier
+  const calcul = calculAtelier(texte); // fractions, pieds et pouces, conversions, béton, peinture, bardeaux
+  const locale = (!demande.musique && await reponseVoix(texteNormal, cfg, true)) || reponseLocale(texteNormal, cfg) || reponseListe(texte) || (calcul && { texte: calcul }) || reponseRepete(texteNormal, cfg)
+    || await reponseVoix(texteNormal, cfg) || await reponseCeQuiJoue(texteNormal, demande.musique)
+    || (app && { texte: '', actions: [{ genre: 'app', ...app }] }) || await reponseOrdi(texteNormal, demande.app);
   if (locale) {
     for (const a of locale.actions || []) emettre({ type: 'action', ...a });
-    if (locale.texte) emettre({ type: 'phrase', texte: locale.texte });
-    noterEchange(texte, locale.texte || '(fait)');
+    if (locale.texte) emettre({ type: 'phrase', texte: locale.texte, vitesse: locale.vitesse });
+    noterEchange(texte, locale.texte || '(fait)', locale.repete);
     return emettre({ type: 'fin', ok: true, cerveau: 'local', mode: 'rapide', duree: duree(), affichage: lireAffichage() });
   }
 
   // ---- 0b. Ce qui demande clairement le gros modèle (canvas, fichiers, Internet) y va directement ----
   // La météo et les nouvelles sont prêtes d'avance : le cerveau rapide y répond. Sans elles (pas d'Internet
   // au moment de les chercher), le gros cerveau cherche lui-même.
-  demande.infos = await infosPour(texteNormal, cfg);
-  const sansInfos = !demande.infos && (MOTS_METEO.test(texteNormal) || MOTS_NOUVELLES.test(texteNormal));
-  const motsGros = /\b(canvas|ecran|montre|montrer|affiche|afficher|dessine|dessiner|diagramme|plan|plans|schema|croquis|tableau|3d|modele|note|notes|prends en note|ecris|ecrire|ajoute|ajouter|enleve|modifie|change le|mets|sauvegarde|enregistre|garde|fichier|document|cherche|chercher|recherche|internet|google|en ligne|prix|ouvre|ouvrir)\b/;
+  const infos = await infosPour(texteNormal, cfg);
+  const sansInfos = !infos && (MOTS_METEO.test(texteNormal) || MOTS_NOUVELLES.test(texteNormal));
+  demande.infos = [ecranDeJarvis(demande.app), demande.musique && `Musique qui joue en ce moment dans Jarvis : « ${demande.musique} »`,
+    resumeListes(lesListes()), infos]
+    .filter(Boolean).join('\n');
+  const motsGros = /\b(canvas|ecran|montre|montrer|affiche|afficher|dessine|dessiner|diagramme|plan|plans|schema|croquis|tableau|3d|modele|note|notes|prends en note|ecris|ecrire|ajoute|ajouter|enleve|modifie|change le|sauvegarde|enregistre|garde|fichier|document|cherche|chercher|recherche|internet|google|en ligne|prix|ouvre|ouvrir)\b/;
   // Musique, vidéos, minuteurs, rappels : pas besoin d'Internet pour le modèle (Jarvis s'en occupe)
   const motsActions = /\b(youtube|musique|chanson|chansons|toune|tounes|video|videos|minuteur|minuterie|chrono|timer|rappelle|rappel|alarme|calendrier|agenda|rendez vous|rdv)\b/;
   const motsInternet = /\b(cherche|chercher|recherche|internet|google|en ligne|prix)\b/;
   const internet = motsInternet.test(texteNormal) || sansInfos;
-  const directGros = ((motsGros.test(texteNormal) || sansInfos) && (internet || !motsActions.test(texteNormal))) ||
+  // « Ferme le canvas pis mets du rock » : fermer ou agrandir l'app, le cerveau rapide le fait avec [APP: …]
+  const sansApp = texteNormal.replace(/\b(?:ferme|fermes|cache|caches|enleve|tasse|agrandis|reduis|rouvre)(?: moi)?(?: le| l| mon| ton)? (?:canvas|canva|ecran)\b/g, ' ');
+  const directGros = ((motsGros.test(sansApp) || sansInfos) && (internet || !motsActions.test(texteNormal))) ||
     (internet && motsActions.test(texteNormal));
 
   // ---- 1. Cerveau rapide ----
@@ -2277,7 +2548,7 @@ const serveur = http.createServer(async (req, res) => {
 
     // Question : la réponse arrive en morceaux (une ligne JSON par événement)
     if (p === '/api/demander' && req.method === 'POST') {
-      const { texte, minuteurs, examen } = await lireCorps(req);
+      const { texte, minuteurs, examen, musique, app } = await lireCorps(req);
       modeExamen = !!examen;
       if (!texte || !String(texte).trim()) return envoyerJSON(res, 400, { ok: false, erreur: 'vide' });
       if (Array.isArray(minuteurs)) minuteursActifs = minuteurs.slice(0, 20);
@@ -2288,6 +2559,8 @@ const serveur = http.createServer(async (req, res) => {
         annulee: false,
         surAnnulation: (f) => annulations.push(f),
         annuler() { if (this.annulee) return; this.annulee = true; for (const f of annulations) f(); },
+        musique: typeof musique === 'string' ? musique.replace(/\s+/g, ' ').trim().slice(0, 200) : '', // ce qui joue dans Jarvis
+        app: etatAppValide(app), // ce qui est ouvert à l'écran de Jarvis
       };
       demandeCourante = demande;
       journal('question', { texte });
@@ -2351,12 +2624,12 @@ const serveur = http.createServer(async (req, res) => {
         const r = await reglerSon(commande === 'plus fort' ? '+10' : '-10');
         return envoyerJSON(res, 200, { ok: !!r.affiche, fait: !!r.affiche, affiche: r.affiche || '' });
       }
-      const action = { pause: 'pause', stop: 'pause', reprendre: 'lecture', suivante: 'suivante', precedente: 'precedente' }[commande];
+      const action = { pause: 'pause', stop: 'pause', reprendre: 'lecture', suivante: 'suivante', precedente: 'precedente', aleatoire: 'aleatoire', ordre: 'ordre' }[commande];
       if (!action) return envoyerJSON(res, 400, { ok: false, erreur: 'commande inconnue' });
       const r = await ordi('musique', action);
       if (!r.ok) console.log('[ordi] musique :', r.erreur);
       journal('ordi.musique', { commande, fait: r.fait, lecteurs: r.lecteurs });
-      return envoyerJSON(res, 200, { ok: !!r.ok, fait: !!r.fait });
+      return envoyerJSON(res, 200, { ok: !!r.ok, fait: !!r.fait, lecteurs: r.lecteurs || 0 });
     }
 
     if (p === '/api/annuler' && req.method === 'POST') {
@@ -2391,6 +2664,7 @@ const serveur = http.createServer(async (req, res) => {
       if (demandeCourante) demandeCourante.annuler();
       const corpsNC = await lireCorps(req).catch(() => ({}));
       const echanges = (corpsNC && corpsNC.examen) ? [] : historique.slice(); // examen : pas de résumé en mémoire
+      if (corpsNC && corpsNC.examen) listesExamen = creerListes(null);
       const fichierConv = conversation ? conversation.fichier : '';
       const oublis = oublisEnCours;
       historique = [];
@@ -2499,6 +2773,9 @@ serveur.listen(PORT, '127.0.0.1', async () => {
   rangerConversationInterrompue();
   demarrerTTS();
   demarrerSTT();
+  // Le gros cerveau apprend l'app par bob/CLAUDE.md (@APP.md), refait ici à partir de commandes-app.js
+  try { fs.writeFileSync(path.join(WS, 'APP.md'), '# Contrôler l\'app de Jarvis\n\n' + aideApp() + '\n', 'utf8'); }
+  catch (e) { console.log('  ⚠ APP.md pas écrit :', e.message); }
   // Prêts d'avance : la liste des programmes (« ouvre Spotify ») et la météo et les nouvelles
   if (IS_WIN) listeApplis();
   prechargerInfos(cfg);
