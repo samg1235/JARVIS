@@ -25,7 +25,7 @@ try {
   Invoke-WebRequest -UseBasicParsing "https://github.com/$proprio/$depot/archive/refs/heads/main.zip" -OutFile $zip -TimeoutSec 180
   Expand-Archive $zip -DestinationPath $tmp -Force
   $src = (Get-ChildItem $tmp -Directory | Select-Object -First 1).FullName
-  robocopy $src $racine /E /NFL /NDL /NJH /NJS /NP /XF config.json mise-a-jour.txt MEMOIRE.md /XD .venv voix conversations documents ecran .bob | Out-Null
+  robocopy $src $racine /E /NFL /NDL /NJH /NJS /NP /XF config.json mise-a-jour.txt MEMOIRE.md /XD .venv voix conversations documents ecran souvenirs .bob | Out-Null
   Write-Host "Jarvis est a jour ($distante)."
 } catch {
   Write-Host 'Mise a jour impossible pour l''instant (Internet ?). Jarvis demarre quand meme.'

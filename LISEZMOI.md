@@ -2,32 +2,24 @@
 
 ## Installation (une seule fois)
 
-1. **Node.js** : installe la version LTS depuis https://nodejs.org (si `node -v` ne marche pas dans le Terminal).
-2. **Codex** : dans le Terminal,
-   ```
-   npm install -g @openai/codex
-   codex login
-   ```
-   Choisis **« Sign in with ChatGPT »** et connecte-toi avec le compte ChatGPT (celui à 30 $).
-   Jarvis utilise les limites de cet abonnement : aucune facture API.
+### Windows (l'ordi de papa)
+Double-clic sur `INSTALLER.bat`. Il installe tout, gratuitement :
+Node.js, Python, la voix québécoise, **Whisper** (comprend ta voix, sur l'ordi : 0,5 Go, ou 2,5 Go de plus
+avec une carte NVIDIA), Git et **Claude**.
+À la fin, Claude s'ouvre une fois pour se connecter : choisis « Claude account with subscription »,
+connecte-toi avec le compte Claude, puis tape `/exit`.
 
-3. **Claude (optionnel, 2e cerveau)** : `sudo npm install -g @anthropic-ai/claude-code` puis `claude` pour te connecter
-   avec ton compte Claude (tape `/exit` après). Dans ⚙️ « Cerveau de Jarvis », Jarvis passe automatiquement
-   à l'autre quand ChatGPT ou Claude n'a plus de crédits.
-4. **Voix (recommandé)** : double-clic sur `install-voix.command` (Mac) ou `install-voix.bat` (Windows).
-   Ça installe les voix québécoises de Microsoft (Antoine, Jean, Thierry, Sylvie — besoin d'Internet)
-   et Piper (voix open source hors ligne, accent français) en secours.
-   Sans ça, Jarvis utilise la voix du navigateur (robotique).
-
-5. **Whisper (fortement recommandé)** : après la voix, double-clic sur `install-ecoute.command` (Mac) ou
-   `install-ecoute.bat` (Windows). Jarvis comprend beaucoup mieux le français québécois (téléchargement ~1,6 Go une fois).
+### Mac
+1. **Node.js** : version LTS depuis https://nodejs.org.
+2. **Claude** (le cerveau de Jarvis) : `sudo npm install -g @anthropic-ai/claude-code` puis `claude` pour te
+   connecter avec le compte Claude (tape `/exit` après). Jarvis utilise les limites de cet abonnement : aucune facture API.
+3. **Voix** : double-clic sur `install-voix.command` (voix québécoises de Microsoft + Piper hors ligne).
+4. **Whisper** : double-clic sur `install-ecoute.command` (comprend beaucoup mieux le français québécois).
 
 ## Démarrer
 
-- **Mac** : double-clic sur `start.command` (la première fois : clic droit → Ouvrir).
-  Ou dans le Terminal : `cd "~/Downloads/AI PAPA"` puis `node server.js`.
-- **Windows** : double-clic sur `start.bat`.
-- Ouvre **http://localhost:4321** dans **Google Chrome** (ou Edge sur Windows).
+- **Windows** : l'icône JARVIS sur le Bureau (ou `JARVIS.bat`). Jarvis se met à jour tout seul depuis GitHub.
+- **Mac** : double-clic sur `start.command` (la première fois : clic droit → Ouvrir), puis http://localhost:4321 dans Chrome.
 - Clique sur le **micro** une fois pour activer Jarvis, et autorise le micro.
 
 ## Utiliser
@@ -36,20 +28,33 @@
   « Bonjour Jarvis, combien font 37 fois 22 ? »
 - Ensuite, parle normalement : pas besoin de redire « Bonjour Jarvis ».
 - Pour **couper Jarvis** pendant qu'il parle : parle par-dessus lui (nouvelle question), dis « arrête », ou appuie sur le micro.
+- **Couper le micro** (pendant la conversation, même quand il réfléchit) : vous pouvez vous parler entre vous,
+  Jarvis n'entend rien mais continue sa réponse. « Rallumer le micro » pour lui reparler. Si le micro reste
+  coupé 10 minutes sans rien, la conversation se ferme et Jarvis réattend « Bonjour Jarvis ».
 - « **Merci** » → fin de la conversation. Il faudra redire « Bonjour Jarvis ».
 - Après 2 minutes de silence, la conversation se ferme toute seule (réglable).
 - « Montre-moi le plan de la boîte en verre » → Jarvis cherche dans `bob/documents` et l'affiche.
+- « **Retiens que** ma scie à table c'est une DeWalt 10 pouces » → Jarvis le garde pour toujours.
+  « **Oublie** ma scie à table » → c'est effacé de sa mémoire, de ses fiches et des anciennes conversations.
+  Le reste, il le trie tout seul après chaque conversation : il garde ce qui est important (projets, mesures,
+  matériaux, équipement, décisions) et laisse faire la jasette.
 - Le ⚙️ en haut à droite : nom, phrase de réveil, phrase de fin, voix, dossiers à consulter.
 
 ## Les dossiers
 
 - `bob/AGENTS.md` : la personnalité et les règles de Jarvis (modifiable).
-- `bob/documents/` : la mémoire de Jarvis (diagrammes, plans, notes). Il y sauvegarde ce qu'il crée.
+- `bob/MEMOIRE.md` : l'essentiel que Jarvis a toujours en tête (court, 50 lignes au plus).
+- `bob/souvenirs/` : une fiche par projet ou sujet (cabanon, auto…), avec les détails. Jarvis la lit quand on en parle.
+- `bob/conversations/` : chaque conversation mot pour mot, pour retrouver un détail.
+- `bob/documents/` : les diagrammes, plans et notes que Jarvis a créés.
+- `bob/.bob/memoire-versions/` : une copie de la mémoire avant chacun des 10 derniers rangements (en cas de pépin).
 - `bob/ecran/` : ce qui est affiché à l'écran.
 - `config.json` : les réglages.
 
 ## À savoir (prototype)
 
-- La reconnaissance vocale passe par Chrome (service de Google) : il faut Internet,
-  et l'audio est envoyé à Google pendant que Jarvis écoute. Version 2 : Whisper en local.
-- Codex prend quelques secondes à répondre. « Réflexion » dans les réglages : plus bas = plus rapide.
+- Avec Whisper, la voix est transcrite sur l'ordi, **en continu** : le texte s'affiche pendant que tu parles,
+  et Claude commence à répondre dès que ta phrase a l'air finie. Jarvis s'ajuste tout seul à la vitesse de l'ordi
+  (carte graphique NVIDIA si elle marche, sinon le processeur).
+- Sans Whisper, Jarvis utilise la reconnaissance du navigateur (Internet, moins précise en québécois).
+- Jarvis utilise seulement Claude : Haiku pour les réponses rapides, Sonnet pour le reste (réglable).

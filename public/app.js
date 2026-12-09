@@ -12,6 +12,9 @@ const $ = (id) => document.getElementById(id);
 // reflexion : Codex réfléchit
 // parle     : Jarvis répond à voix haute
 let etat = 'off';
+// Micro coupé pendant une conversation : Jarvis continue de réfléchir et de répondre, mais n'écoute plus
+// (on peut se parler entre nous sans qu'il le prenne pour une demande). Se rallume en fin de conversation.
+let microCoupe = false;
 let cfg = null;
 let voixChoisie = null;
 
@@ -20,9 +23,11 @@ const TEXTES = {
   veille:    () => cfg.reveilVocal
     ? [`Dis « ${reveil.actif ? 'Hey Jarvis' : majuscule(cfg.phraseReveil)} »`, 'Jarvis attend que tu l\'appelles']
     : ['Jarvis est prêt', 'Appuie sur « Parler à Jarvis »'],
-  ecoute:    () => [cfg.nom ? `Je t'écoute, ${cfg.nom}…` : 'Je t\'écoute…', 'Qu\'est-ce que je peux faire pour toi ?'],
-  reflexion: () => ['Je réfléchis…', ''],
-  parle:     () => ['Jarvis parle…', 'Parle par-dessus lui pour le couper'],
+  ecoute:    () => microCoupe
+    ? ['Micro coupé', 'Appuie sur « Rallumer le micro » pour me parler']
+    : [cfg.nom ? `Je t'écoute, ${cfg.nom}…` : 'Je t\'écoute…', 'Qu\'est-ce que je peux faire pour toi ?'],
+  reflexion: () => ['Je réfléchis…', microCoupe ? 'Micro coupé : vous pouvez parler entre vous' : ''],
+  parle:     () => ['Jarvis parle…', microCoupe ? 'Micro coupé : il ne vous entend pas' : 'Parle par-dessus lui pour le couper'],
   muet:      () => ['Micro coupé', 'Jarvis n\'écoute pas'],
 };
 
@@ -33,14 +38,17 @@ function journal(type, donnees) {
 
 function majuscule(s) { return (s || '').replace(/(^|\s)(\S)/g, (m, a, b) => a + b.toUpperCase()); }
 
+const EN_CONVERSATION = ['ecoute', 'reflexion', 'parle'];
 function changerEtat(nouvel, principal, sous) {
   if (nouvel !== etat) journal('etat', { de: etat, a: nouvel });
   etat = nouvel;
+  if (microCoupe && !EN_CONVERSATION.includes(nouvel)) { microCoupe = false; appliquerMicro(); } // conversation finie
   document.body.className = document.body.className.replace(/\betat-\S+/g, '').trim() + ' etat-' + nouvel;
+  document.body.classList.toggle('micro-coupe', microCoupe);
   const [p, s] = TEXTES[nouvel] ? TEXTES[nouvel]() : ['', ''];
   $('statut').textContent = principal ?? p;
   $('sousStatut').textContent = sous ?? s;
-  $('indice').textContent = (nouvel === 'ecoute' || nouvel === 'reflexion' || nouvel === 'parle')
+  $('indice').textContent = EN_CONVERSATION.includes(nouvel) && !microCoupe
     ? `Dis « ${majuscule(cfg.phraseFin)} » pour terminer la conversation` : '';
   majBoutons();
   ecouteSelonEtat();
@@ -94,7 +102,8 @@ function ressemblance(a, b) {
   return 1 - distance(a, b) / max;
 }
 // Cherche la phrase de réveil dans le texte (tolère les petites erreurs de transcription).
-// Retourne null si absente, sinon le texte qui suit la phrase.
+// Retourne null si absente, sinon le texte SANS la phrase : ce qui suit, et aussi ce qui la précède,
+// car on dit souvent le nom à la fin (« Ça va, Jarvis ? », « Quelle heure il est, Jarvis ? »).
 function trouverPhrase(texte, phrase, seuil = 0.72) {
   // chaque mot normalisé garde l'index du mot original d'où il vient
   const originaux = (texte || '').trim().split(/\s+/).filter(Boolean);
@@ -116,19 +125,24 @@ function trouverPhrase(texte, phrase, seuil = 0.72) {
       } else if (score < 0.82) {
         score = 0; // mots collés ou séparés : on exige une ressemblance plus forte
       }
-      if (score > meilleur.score) meilleur = { score, fin: i + taille };
+      if (score > meilleur.score) meilleur = { score, debut: i, fin: i + taille };
     }
   }
   if (meilleur.score < seuil) return null;
-  // texte original qui suit la phrase (avec ponctuation et accents)
-  const dernierOriginal = mots[meilleur.fin - 1].idx;
-  return originaux.slice(dernierOriginal + 1).join(' ').replace(/^[,.!?;:\s]+/, '').trim();
+  // texte original autour de la phrase (avec ponctuation et accents)
+  const avant = originaux.slice(0, mots[meilleur.debut].idx).join(' ').replace(/[,;:\s]+$/, '');
+  const apres = originaux.slice(mots[meilleur.fin - 1].idx + 1).join(' ');
+  return (avant + ' ' + apres).replace(/^[,.!?;:\s]+/, '').trim();
 }
 // « Hey Jarvis », « Hé Jarvis », ou juste « Jarvis » (tolère « jarvisse », « djarvis »…). null si absent, sinon la suite.
+const MOTS_APPEL = new Set(['hey', 'he', 'eh', 'hi', 'hello', 'ok', 'okay', 'allo', 'bonjour', 'bonsoir', 'salut', 'yo',
+  'bon', 'ben', 'bien', 'la', 'dis', 'coudonc', 'alors', 'pis', 'euh', 'heu', 'hum']);
 function trouverReveil(texte) {
-  const r = trouverPhrase(texte, cfg.phraseReveil);
-  if (r !== null) return r;
-  return trouverPhrase(texte, 'jarvis', 0.78);
+  let r = trouverPhrase(texte, cfg.phraseReveil);
+  if (r === null) r = trouverPhrase(texte, 'jarvis', 0.78);
+  if (r === null) return null;
+  // « Allô Jarvis », « Ok là Jarvis » : juste un appel, pas une question
+  return normaliser(r).split(' ').filter(Boolean).every((m) => MOTS_APPEL.has(m)) ? '' : r;
 }
 let reveilT = -1e9; // moment du dernier réveil (les mots « Hey Jarvis » qui arrivent ensuite sont enlevés de la question)
 // Ce qu'on entend ressemble à ce que Jarvis dit en ce moment → c'est l'écho de sa voix
@@ -139,8 +153,11 @@ function estEcho(texte) {
   const communs = mots.filter((m) => motsBob.has(m)).length;
   return communs / mots.length >= 0.5;
 }
+// « Arrête », « c'est bon », « ok ok » : seulement quand c'est (presque) tout ce qu'il dit.
+// Dans une vraie phrase (« C'est bon, t'as fait ça avec quoi ? »), ce n'est pas un ordre d'arrêter.
 function estStop(texte) {
   const t = normaliser(texte);
+  if (nbMots(t) > 6) return false;
   if (/\b(musique|video|youtube|toune|chanson|minuteur|timer|chrono|rappel)\b/.test(t)) return false;
   return /\b(arrete|arretes|stop|stoppe|tais toi|chut|laisse faire|c est beau|c est bon|ok ok)\b/.test(t);
 }
@@ -239,15 +256,17 @@ async function ouvrirSilero() {
       preSpeechPadMs: 400,
       minSpeechMs: 250,
       startOnLoad: true,
-      onSpeechStart: () => { if (ecouteActive()) debutParoleHumaine(); },
-      onVADMisfire: () => { journal('son', { silero: true, raison: 'trop court' }); finTranscription('', true); },
+      onFrameProcessed: (probs, trame) => tramePourContinu(probs, trame),
+      onSpeechStart: () => { paroleIgnoree = microCoupe; debutPhraseContinu(); if (ecouteActive()) debutParoleHumaine(); },
+      onVADMisfire: () => { paroleIgnoree = false; abandonPhraseContinu(); journal('son', { silero: true, raison: 'trop court' }); finTranscription('', true); },
       onSpeechEnd: (audio) => {
         const duree = Math.round(audio.length / 16);
-        if (!ecouteActive()) return;
+        // Phrase commencée pendant que le micro était coupé : jetée au complet, même si on l'a rallumé entre-temps
+        if (!ecouteActive() || paroleIgnoree) { paroleIgnoree = false; return abandonPhraseContinu(); }
         const tropLongEnVeille = etat === 'veille' && duree > 9000;
         journal('son', { silero: true, duree_ms: duree, envoye: !tropLongEnVeille, etat });
-        if (tropLongEnVeille) return finTranscription('', true);
-        envoyerATranscrire([audio]);
+        if (tropLongEnVeille) { abandonPhraseContinu(); return finTranscription('', true); }
+        finPhraseContinu(audio);
       },
     });
     silero = true;
@@ -260,7 +279,34 @@ async function ouvrirSilero() {
   }
 }
 function ecouteActive() {
-  return !(etat === 'off' || etat === 'muet' || (etat === 'veille' && !cfg.reveilVocal));
+  return !(microCoupe || etat === 'off' || etat === 'muet' || (etat === 'veille' && !cfg.reveilVocal));
+}
+let paroleIgnoree = false; // la phrase en cours a été dite (en partie) micro coupé
+
+// Bouton « Couper le micro » pendant une conversation. Le micro donne du silence (Silero, Whisper et
+// l'animation n'entendent plus rien) et ce qu'on était en train de dire au moment de couper est jeté.
+function appliquerMicro() {
+  try { if (fluxMicro) fluxMicro.getAudioTracks().forEach((t) => { t.enabled = !microCoupe; }); } catch {}
+}
+function basculerMicro(couper) {
+  if (couper === microCoupe || (couper && !EN_CONVERSATION.includes(etat))) return;
+  microCoupe = couper;
+  journal('micro', { coupe: couper, etat });
+  if (couper) {
+    if (continu.actif) paroleIgnoree = true;
+    abandonPhraseContinu();
+    continu.avant = [];
+    vadSeuil.parle = false;
+    vadSeuil.paquets = [];
+    vadSeuil.preroll = [];
+    clearTimeout(minuterieAnticipation);
+    if (volumeBaisse) retablirVolume();
+    $('entendu').classList.remove('visible');
+  }
+  appliquerMicro();
+  // Rafraîchit textes et boutons sans changer d'état (garde « Je regarde ça… » pendant qu'il travaille)
+  changerEtat(etat, etat === 'ecoute' ? undefined : $('statut').textContent);
+  relancerFermetureAuto();
 }
 
 async function ouvrirCapture() {
@@ -283,7 +329,7 @@ async function ouvrirCapture() {
 }
 
 function paquetMicro(p) {
-  if (!vadSeuil.actif || etat === 'off' || etat === 'muet' || (etat === 'veille' && !cfg.reveilVocal)) { vadSeuil.parle = false; return; }
+  if (!vadSeuil.actif || !ecouteActive()) { vadSeuil.parle = false; return; }
   let s = 0;
   for (let i = 0; i < p.length; i++) s += p[i] * p[i];
   const rms = Math.sqrt(s / p.length);
@@ -348,20 +394,140 @@ function montrerEntendu(texte, enCours = false) {
   if (!enCours) minuterieEntendu = setTimeout(() => el.classList.remove('visible'), 7000);
 }
 
-// Les phrases sont transcrites dans l'ordre
+// Les phrases sont transcrites dans l'ordre.
+// « deja » : la transcription est déjà faite (ou en train) par Whisper en continu : pas de 2e calcul.
 let fileTranscription = Promise.resolve();
 let transcriptionsEnAttente = 0;
-function envoyerATranscrire(paquets) {
-  const wav = versWav(paquets);
+function envoyerATranscrire(paquets, deja = null) {
+  const wav = deja ? null : versWav(paquets);
+  const finParole = performance.now();
   transcriptionsEnAttente++;
   fileTranscription = fileTranscription.then(async () => {
     try {
       montrerEntendu('… transcription', true);
-      const r = await (await fetch('/api/transcrire', { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav })).json();
+      const r = deja ? await deja
+        : await (await fetch('/api/transcrire', { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav })).json();
       transcriptionsEnAttente--;
+      journal('continu.fin', { reutilise: !!deja, attente_ms: Math.round(performance.now() - finParole) });
       finTranscription(r.ok ? r.texte : '', false, r);
     } catch { transcriptionsEnAttente--; finTranscription(''); }
   });
+}
+
+// ---------------------------------------------------------------
+// Whisper en continu : Jarvis transcrit PENDANT qu'il parle, au lieu d'attendre la fin.
+// À chaque petite pause (0,3 s), tout ce qu'il a dit est transcrit et s'affiche. S'il ne dit rien
+// d'autre ensuite, ce texte devient la phrase finale (aucun 2e calcul à la fin) et Claude commence
+// à répondre pendant que Jarvis s'assure qu'il a fini de parler (Silero attend 0,8 s de silence).
+// Sur un ordi lent (calculMs), on attend une pause un peu plus longue.
+// ---------------------------------------------------------------
+const continu = {
+  actif: false,          // une phrase est en cours (entre le début et la fin de la parole)
+  numero: 0,             // numéro de la phrase en cours
+  avant: [],             // ~400 ms de son juste avant le début de la parole
+  trames: [], ech: 0,    // son de la phrase depuis son début (16 kHz)
+  derniereVoix: 0,       // position (en échantillons) de la dernière trame de voix
+  silenceMs: 0,          // silence depuis la dernière trame de voix
+  enCours: null,         // aperçu en train de se calculer : { promesse, numero, voix }
+  resultat: null,        // dernier aperçu terminé de cette phrase : { r, voix }
+  dernierEnvoi: 0,
+  nbApercus: 0,
+  calculMs: 1200,        // temps d'une transcription sur cet ordi (s'ajuste tout seul)
+};
+const SEUIL_VOIX = 0.35; // comme le seuil de fin de Silero : sous ce seuil, c'est du silence
+
+function debutPhraseContinu() {
+  continu.actif = true;
+  continu.numero++;
+  continu.trames = continu.avant;
+  continu.avant = [];
+  continu.ech = continu.trames.reduce((t, x) => t + x.length, 0);
+  continu.derniereVoix = continu.ech;
+  continu.silenceMs = 0;
+  continu.resultat = null;
+  continu.nbApercus = 0;
+  continu.dernierEnvoi = performance.now();
+}
+function abandonPhraseContinu() {
+  continu.actif = false;
+  continu.numero++;
+  continu.trames = [];
+  continu.resultat = null;
+}
+
+function tramePourContinu(probs, trame) {
+  if (!trame || !modeWhisper || microCoupe || paroleIgnoree) return;
+  const copie = trame.slice(); // Silero peut réutiliser son tampon
+  if (!continu.actif) {
+    continu.avant.push(copie);
+    if (continu.avant.length > 13) continu.avant.shift(); // ~400 ms (trames de 32 ms)
+    return;
+  }
+  continu.trames.push(copie);
+  continu.ech += copie.length;
+  if (probs && probs.isSpeech >= SEUIL_VOIX) {
+    continu.derniereVoix = continu.ech;
+    continu.silenceMs = 0;
+    // Il parle encore : Jarvis ne commence pas sa réponse à voix haute avant qu'il ait fini
+    if (etat === 'ecoute' || etat === 'reflexion') silenceJusqua = Math.max(silenceJusqua, performance.now() + 900);
+  } else continu.silenceMs += copie.length / 16;
+
+  // Un aperçu à chaque petite pause, quand la conversation écoute (pas en veille, pas pendant que Jarvis parle).
+  // Pas d'aperçus réguliers pendant qu'il parle : mesuré, ils occupaient Whisper juste au moment où il finissait
+  // sa phrase, et la phrase finale attendait derrière (plus lent qu'avant).
+  if (etat !== 'ecoute' || continu.enCours || continu.ech > 16000 * 28) return;
+  const pauseMs = continu.calculMs > 1500 ? 450 : 300; // ordi lent : on attend une vraie pause
+  const dejaCouvert = continu.resultat && continu.resultat.voix >= continu.derniereVoix;
+  if (continu.silenceMs >= pauseMs && !dejaCouvert) lancerApercu(true);
+}
+
+function lancerApercu(enPause) {
+  const numero = continu.numero;
+  const voix = continu.derniereVoix;
+  const n = continu.ech;
+  const son = new Float32Array(n);
+  let o = 0;
+  for (const t of continu.trames) { son.set(t, o); o += t.length; }
+  continu.dernierEnvoi = performance.now();
+  continu.nbApercus++;
+  const debut = performance.now();
+  const promesse = fetch('/api/transcrire?partiel=1', { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: versWav([son]) })
+    .then((x) => x.json())
+    .catch(() => ({ ok: false }))
+    .then((r) => {
+      continu.calculMs = Math.round(continu.calculMs * 0.6 + (performance.now() - debut) * 0.4);
+      if (continu.enCours && continu.enCours.promesse === promesse) continu.enCours = null;
+      if (numero !== continu.numero || !r.ok) return r; // phrase finie ou annulée : finPhraseContinu s'en occupe
+      continu.resultat = { r, voix };
+      if (continu.actif && r.texte && etat === 'ecoute') {
+        // Toujours rien dit depuis la pause : la phrase a l'air finie → Claude peut commencer d'avance
+        anticipationWhisper = enPause && continu.derniereVoix <= voix;
+        try { traiterParole('', r.texte); } finally { anticipationWhisper = false; }
+      }
+      return r;
+    });
+  continu.enCours = { promesse, numero, voix };
+}
+
+// Fin de la phrase (Silero) : on réutilise l'aperçu s'il couvre déjà tout ce qu'il a dit
+function finPhraseContinu(audio) {
+  const numero = continu.numero;
+  const voix = continu.derniereVoix;
+  const res = continu.resultat;
+  const enCours = continu.enCours && continu.enCours.numero === numero ? continu.enCours : null;
+  let deja = null;
+  if (modeWhisper && continu.actif) {
+    if (res && res.voix >= voix) deja = Promise.resolve(res.r);
+    else if (enCours && enCours.voix >= voix) deja = enCours.promesse.then((r) => (r.ok ? r : transcrireSon(audio)));
+  }
+  journal('continu', { apercus: continu.nbApercus, reutilise: !!deja, calcul_ms: continu.calculMs });
+  abandonPhraseContinu();
+  if (deja) envoyerATranscrire(null, deja);
+  else envoyerATranscrire([audio]);
+}
+function transcrireSon(audio) {
+  return fetch('/api/transcrire', { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: versWav([audio]) })
+    .then((x) => x.json()).catch(() => ({ ok: false }));
 }
 
 function finTranscription(texte, ignore = false, r = null) {
@@ -435,6 +601,7 @@ function creerReco() {
     // 'no-speech' et 'aborted' sont normaux : on redémarre tout seul
   };
   reco.onresult = (e) => {
+    if (microCoupe) return;
     let interim = '';
     let final = '';
     for (let i = e.resultIndex; i < e.results.length; i++) {
@@ -476,7 +643,7 @@ function arreterReco() {
 function ecouteSelonEtat() {
   // En veille avec « Hey Jarvis » : le détecteur sur l'ordi ET la reconnaissance du navigateur écoutent ensemble ;
   // le premier des deux qui entend « Jarvis » réveille (beaucoup plus fiable qu'un seul)
-  if (etat === 'off' || etat === 'muet' || modeWhisper || (etat === 'veille' && !cfg.reveilVocal)) arreterReco();
+  if (!ecouteActive() || modeWhisper) arreterReco();
   else { recoDoitTourner = true; demarrerReco(); }
   majReveil();
 }
@@ -647,18 +814,20 @@ function traiterParole(final, interim) {
       afficherLui((tamponFinal || tamponBase) + ' ' + interim);
       $('ligneBob').classList.remove('visible');
       if (minuterieEnvoi) programmerEnvoi(800); // il parle encore : on attend
-      // Envoi anticipé : si ses mots ne changent plus pendant un instant, on commence déjà
+      // Envoi anticipé : si ses mots ne changent plus pendant un instant, on commence déjà.
+      // Whisper en continu : seulement quand l'aperçu a été pris pendant une pause et que la phrase a l'air finie.
       clearTimeout(minuterieAnticipation);
-      if (!modeWhisper) {
+      if (!modeWhisper || anticipationWhisper) {
         const base = tamponFinal || tamponBase;
         const texte = (base + ' ' + interim).trim();
+        const suspendue = modeWhisper && MOTS_SUSPENDUS.test(normaliser(texte));
         minuterieAnticipation = setTimeout(() => {
-          if (etat !== 'ecoute' || nbMots(texte) < 2 || estPhraseFin(texte)) return;
+          if (etat !== 'ecoute' || nbMots(texte) < 2 || estPhraseFin(texte) || suspendue) return;
           clearTimeout(minuterieEnvoi);
           speculation = { texte, base };
-          journal('anticipation', { envoyee: texte });
+          journal('anticipation', { envoyee: texte, whisper: modeWhisper });
           poserQuestion(texte, { anticipee: true });
-        }, Math.max(650, pauseMs() - 1500));
+        }, modeWhisper ? 0 : Math.max(650, pauseMs() - 1500));
       }
     }
     if (final) {
@@ -667,7 +836,8 @@ function traiterParole(final, interim) {
       tamponFinal = (tamponFinal + ' ' + final).trim();
       tamponBase = '';
       afficherLui(tamponFinal);
-      programmerEnvoi(delaiEnvoi());
+      // Whisper : une phrase qui finit sur « et… », « pis… », « euh… » → il cherche ses mots, on lui laisse le temps
+      programmerEnvoi(modeWhisper && MOTS_SUSPENDUS.test(normaliser(tamponFinal)) ? 1200 : delaiEnvoi());
     }
   }
 }
@@ -689,6 +859,7 @@ function pausePour(texte) {
 }
 let speculation = null;          // question envoyée avant la fin de sa phrase : { texte, base }
 let minuterieAnticipation = null;
+let anticipationWhisper = false; // l'aperçu Whisper vient d'une pause : on peut répondre d'avance
 
 const delaiEnvoi = () => (modeWhisper ? 150 : 100);
 function programmerEnvoi(delai) {
@@ -707,8 +878,11 @@ function programmerEnvoi(delai) {
 function relancerFermetureAuto() {
   clearTimeout(minuterieFermeture);
   const s = cfg.reveilVocal ? (Number(cfg.fermetureAutoSec) || 0) : 0;
+  // Micro coupé : on se parle entre nous, ça peut durer. La conversation reste ouverte au moins 10 minutes,
+  // puis se ferme (micro rallumé, Jarvis attend « Hey Jarvis ») au cas où on aurait oublié de le rallumer.
+  const delai = microCoupe ? Math.max(s, 600) : s;
   if (s > 0 && etat === 'ecoute') {
-    minuterieFermeture = setTimeout(() => { if (etat === 'ecoute') fermerConversation(`${s} s sans parler`); }, s * 1000);
+    minuterieFermeture = setTimeout(() => { if (etat === 'ecoute') fermerConversation(`${delai} s sans parler${microCoupe ? ' (micro coupé)' : ''}`); }, delai * 1000);
   }
 }
 
@@ -759,17 +933,16 @@ function fermerConversation(raison = '?') {
 const MESSAGES_ERREUR = {
   limite: 'Plus de crédits pour l\'instant. Ça va revenir tantôt.',
   connexion: 'Je suis pas connecté. Il faut refaire la connexion sur l\'ordinateur.',
-  'codex-absent': 'Codex est pas installé sur cet ordinateur.',
   'claude-absent': 'Claude est pas installé sur cet ordinateur.',
   reseau: 'J\'ai pas d\'Internet en ce moment.',
 };
 
-// Pendant la musique : « arrête la musique », « pause », « plus fort »… se font tout de suite, sans ChatGPT
+// Pendant la musique : « arrête la musique », « pause », « plus fort »… se font tout de suite, sans Claude
 function musiqueActive() { return !!(lecteur.yt && !$('lecteur').hidden); }
 function commandeMusiqueLocale(texte) {
   if (!musiqueActive()) return null;
   const t = normaliser(texte).replace(/\b(hey|he|eh|ok|jarvis|s il te plait|stp)\b/g, ' ').replace(/\s+/g, ' ').trim();
-  if (!t || nbMots(t) > 7 || /\b(et|pis|puis|apres|ensuite)\b/.test(t)) return null; // une 2e demande : ChatGPT s'en occupe
+  if (!t || nbMots(t) > 7 || /\b(et|pis|puis|apres|ensuite)\b/.test(t)) return null; // une 2e demande : Claude s'en occupe
   if (/\b(arrete|arretes|stop|stoppe|ferme|fermes|coupe|coupes|eteins|enleve|ote)\b/.test(t) && !/\b(pas|minuteur|timer|rappel|alarme)\b/.test(t)) return 'arreter';
   if (/\b(pause|attends)\b/.test(t)) return 'pause';
   if (/\b(reprends|continue|remets|repars|play)\b/.test(t)) return 'reprendre';
@@ -813,7 +986,7 @@ async function poserQuestion(texte, { anticipee = false } = {}) {
   const traiterEvenement = (ev) => {
     if (maQuestion !== idQuestion) return;
     if (ev.type === 'attente') {
-      changerEtat('reflexion', 'Je regarde ça…', '');
+      changerEtat('reflexion', 'Je regarde ça…');
       direPhrase(ev.texte, 'attente');
     } else if (ev.type === 'outil') {
       montrerActivite(ev);
@@ -828,12 +1001,11 @@ async function poserQuestion(texte, { anticipee = false } = {}) {
       direPhrase(ev.texte);
     } else if (ev.type === 'fin') {
       if (ev.affichage) majEcran(ev.affichage);
-      if (ev.cerveau === 'chatgpt') setTimeout(verifierCredits, 1500);
       const r = $('activite').querySelector('.requete');
       if (r && r.textContent.startsWith('✏️')) r.remove(); // le canvas est prêt
       if (ev.cerveau) {
         $('cerveau').textContent = ev.cerveau === 'local' ? `Jarvis · instantané · ${ev.duree} s`
-          : `${ev.cerveau === 'claude' ? 'Claude' : 'ChatGPT'} · ${ev.mode === 'rapide' ? 'rapide' : 'complet'} · ${ev.duree} s`;
+          : `Claude · ${ev.mode === 'rapide' ? 'rapide' : 'complet'} · ${ev.duree} s`;
       }
       if (!ev.ok) {
         const msg = MESSAGES_ERREUR[ev.erreur] || 'Oups, j\'ai eu un problème. Peux-tu répéter ?';
@@ -1069,7 +1241,7 @@ function nettoyerPourVoix(t) {
     .replace(/`([^`]*)`/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/\[\s*GROS\s*\]/gi, '')
-    .replace(/\[\s*(MUSIQUE|VID[EÉ]O|LECTEUR|MINUTEUR|RAPPEL|ANNULER)[^\]]*\]/gi, '')
+    .replace(/\[\s*(MUSIQUE|VID[EÉ]O|LECTEUR|MINUTEUR|RAPPEL|ANNULER|RETENIR|OUBLIER)[^\]]*\]/gi, '')
     .replace(/[*_#>]+/g, '')
     .replace(/^\s*[-•]\s+/gm, '')
     .replace(/\n{2,}/g, '\n')
@@ -1106,6 +1278,7 @@ function retablirVolume() {
 }
 function surveillerInterruption(dt) {
   if (modeWhisper) return; // avec Whisper, c'est la détection de voix qui baisse le volume
+  if (microCoupe) { tempsVoixHumaine = 0; if (volumeBaisse) retablirVolume(); return; } // on se parle entre nous
   const bobParle = !!sourceCourante;
   const s = bobParle ? Math.max(0, niveauSortie()) : 0;
   sortieLissee += (s - sortieLissee) * Math.min(1, dt * 10);
@@ -1325,6 +1498,8 @@ function executerAction(ev) {
     ajouterMinuteur(d.getTime(), ev.texte, 'rappel');
   } else if (ev.genre === 'annuler' && ev.id) {
     enleverMinuteur(ev.id);
+  } else if (ev.genre === 'memoire' && ev.texte) {
+    montrerEntendu(ev.oubli ? `🗑️ Oublié : ${ev.texte}` : `📌 Retenu : ${ev.texte}`);
   }
 }
 
@@ -1506,8 +1681,8 @@ function bouton(id, b) {
 }
 const arreterBob = () => { speculation = null; annulerQuestion(); passerEnEcoute(); };
 const terminer = () => fermerConversation('bouton Terminer');
+// En veille : Jarvis n'écoute plus du tout, même pas « Hey Jarvis »
 function couperMicro() {
-  if (['ecoute', 'reflexion', 'parle'].includes(etat)) fermerConversation('bouton Couper le micro');
   vadSeuil.parle = false;
   changerEtat('muet');
 }
@@ -1519,17 +1694,22 @@ function majBoutons() {
     arreter: { icone: 'stop', texte: 'Arrêter Jarvis', style: 'primaire', action: arreterBob },
     terminer: { icone: 'fin', texte: 'Terminer la conversation', style: 'danger', action: terminer },
     rallumer: { icone: 'micro', texte: 'Rallumer le micro', style: 'primaire', action: () => changerEtat('veille') },
+    // Pendant la conversation : on coupe seulement le micro, Jarvis continue sa réponse
+    micro: microCoupe
+      ? { icone: 'micro', texte: 'Rallumer le micro', style: 'coupe', action: () => basculerMicro(false) }
+      : { icone: 'microCoupe', texte: 'Couper le micro', action: () => basculerMicro(true) },
   };
   const choix = {
-    off: [B.activer, null],
+    off: [B.activer],
     veille: [B.parler, B.couper],
-    ecoute: [B.terminer, B.couper],
-    reflexion: [B.arreter, B.terminer],
-    parle: [B.arreter, B.terminer],
-    muet: [B.rallumer, null],
-  }[etat] || [null, null];
+    ecoute: [B.terminer, B.micro],
+    reflexion: [B.arreter, B.terminer, B.micro],
+    parle: [B.arreter, B.terminer, B.micro],
+    muet: [B.rallumer],
+  }[etat] || [];
   bouton('btnA', choix[0]);
   bouton('btnB', choix[1]);
+  bouton('btnC', choix[2]);
 }
 $('btnClavier').onclick = () => {
   const f = $('formTexte');
@@ -1570,21 +1750,17 @@ function remplirVoix() {
 $('btnReglages').onclick = () => {
   const f = $('formReglages');
   remplirVoix();
-  for (const k of ['nom', 'ville', 'pauseSec', 'phraseReveil', 'phraseFin', 'voixBob', 'cerveau', 'modeleClaude', 'modeVitesse', 'reconnaissance', 'sttModele', 'silenceFinMs', 'vocabulaire', 'langueEcoute', 'vitesseVoix', 'fermetureAutoSec', 'reflexion', 'modele']) {
+  for (const k of ['nom', 'ville', 'pauseSec', 'phraseReveil', 'phraseFin', 'voixBob', 'modeleClaude', 'modeVitesse', 'reconnaissance', 'sttModele', 'silenceFinMs', 'vocabulaire', 'langueEcoute', 'vitesseVoix', 'fermetureAutoSec']) {
     f.elements[k].value = cfg[k];
   }
   f.elements.voix.value = cfg.voix || '';
   f.elements.reveilVocal.checked = !!cfg.reveilVocal;
   f.elements.dossiers.value = (cfg.dossiers || []).join('\n');
-  verifierCredits().then(() => { if ($('creditsReglages')) $('creditsReglages').textContent = texteCredits(); });
   // N'afficher que ce qui existe sur cet ordi (ex. pas de Claude ni de Whisper chez papa)
   fetch('/api/etat').then((x) => x.json()).then((e) => {
     const form = $('formReglages');
     form.classList.toggle('sans-claude', !e.claude);
     form.classList.toggle('sans-whisper', !e.whisper);
-    for (const o of form.elements.cerveau.options) o.hidden = !e.claude && /claude/.test(o.value) && o.value !== 'auto-chatgpt';
-    if (!e.claude) for (const o of form.elements.cerveau.options) if (o.value === 'auto-chatgpt') o.textContent = 'ChatGPT';
-    $('choixCerveau').hidden = !e.claude || !e.codex;
     $('choixEcoute').hidden = !e.whisper;
   }).catch(() => {});
   $('voile').hidden = false;
@@ -1620,7 +1796,6 @@ $('formReglages').onsubmit = async (e) => {
     phraseFin: f.elements.phraseFin.value.trim(),
     voix: f.elements.voix.value,
     voixBob: f.elements.voixBob.value,
-    cerveau: f.elements.cerveau.value,
     modeleClaude: f.elements.modeleClaude.value,
     modeVitesse: f.elements.modeVitesse.value,
     reconnaissance: f.elements.reconnaissance.value,
@@ -1631,8 +1806,6 @@ $('formReglages').onsubmit = async (e) => {
     langueEcoute: f.elements.langueEcoute.value,
     vitesseVoix: Number(f.elements.vitesseVoix.value) || 1,
     fermetureAutoSec: Number(f.elements.fermetureAutoSec.value) || 0,
-    reflexion: f.elements.reflexion.value,
-    modele: f.elements.modele.value.trim(),
     dossiers: f.elements.dossiers.value.split('\n').map((s) => s.trim()).filter(Boolean),
   };
   const r = await fetch('/api/config', {
@@ -1776,6 +1949,7 @@ function boucle(tms) {
     const e = await (await fetch('/api/etat')).json();
     voixLocaleDispo = !!e.voixLocale;
     whisperDispo = !!e.whisper;
+    if (e.whisperCalculMs) continu.calculMs = Math.max(400, Math.round(e.whisperCalculMs * 1.5)); // vitesse mesurée au démarrage
     // La belle voix démarre quelques secondes après le moteur : on revérifie jusqu'à ce qu'elle soit prête
     if (!e.voixLocale) {
       let essais = 0;
@@ -1791,7 +1965,7 @@ function boucle(tms) {
         }
       }, 2000);
     }
-    if (!e.codex && !e.claude) avertir('Ni Codex (ChatGPT) ni Claude Code ne sont installés. Voir LISEZMOI.');
+    if (!e.claude) avertir('Claude Code n\'est pas installé ou pas connecté : relance INSTALLER.bat dans le dossier JARVIS.');
   } catch {}
   if (!Reco && !whisperDispo) avertir('Ouvre Jarvis dans Google Chrome (ou Edge) pour la reconnaissance vocale.');
   // Whisper peut prendre un moment à se charger (et à se télécharger la 1re fois)
@@ -1801,6 +1975,7 @@ function boucle(tms) {
       const e = await (await fetch('/api/etat')).json();
       if (!e.whisper) return;
       whisperDispo = true;
+      if (e.whisperCalculMs) continu.calculMs = Math.max(400, Math.round(e.whisperCalculMs * 1.5));
       clearInterval(attenteWhisper);
       if (etat !== 'off' && !modeWhisper && await ouvrirCapture()) {
         modeWhisper = true;
@@ -1838,36 +2013,6 @@ function boucle(tms) {
   canal.postMessage({ nouvelle: moi });
 })();
 
-
-// ---------------------------------------------------------------
-// Crédits ChatGPT : pastille quand il en reste peu (et détail dans les Réglages)
-// ---------------------------------------------------------------
-let derniersCredits = null;
-async function verifierCredits() {
-  try {
-    const r = await (await fetch('/api/credits')).json();
-    if (!r.ok || !r.limites) return;
-    derniersCredits = r.limites;
-    const p = r.limites.primary || {};
-    const s = r.limites.secondary || {};
-    const pire = Math.max(Number(p.usedPercent) || 0, Number(s.usedPercent) || 0);
-    const el = $('creditsAlerte');
-    if (pire >= 75) {
-      const reset = (pire === (Number(p.usedPercent) || 0) ? p : s).resetsAt;
-      const quand = reset ? new Date(reset * 1000).toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' }) : '';
-      el.textContent = pire >= 100 ? `Plus de crédits ChatGPT${quand ? ' jusqu\'à ' + quand : ''}` : `Crédits ChatGPT : ${Math.round(pire)} % utilisés`;
-      el.hidden = false;
-    } else el.hidden = true;
-  } catch {}
-}
-function texteCredits() {
-  if (!derniersCredits) return 'Crédits ChatGPT : pas encore lus.';
-  const morceau = (b, nom) => b && b.usedPercent != null ? `${nom} : ${Math.round(b.usedPercent)} % utilisés` +
-    (b.resetsAt ? ` (repart à ${new Date(b.resetsAt * 1000).toLocaleString('fr-CA', { weekday: 'short', hour: '2-digit', minute: '2-digit' })})` : '') : '';
-  return [morceau(derniersCredits.primary, '5 heures'), morceau(derniersCredits.secondary, 'semaine')].filter(Boolean).join(' · ') || 'Crédits ChatGPT : inconnus.';
-}
-setTimeout(verifierCredits, 8000);
-setInterval(verifierCredits, 5 * 60 * 1000);
 
 // Réponse longue : elle défile dans sa boîte (molette / doigt) ; un fondu en bas montre qu'il en reste.
 function majDebordeReponse() {

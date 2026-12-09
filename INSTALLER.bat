@@ -40,7 +40,7 @@ if errorlevel 1 (
 )
 :node_ok
 
-rem --- 3. Python (pour la voix quebecoise)
+rem --- 3. Python (pour la voix quebecoise et Whisper)
 echo [3/7] Python
 if exist ".venv\Scripts\python.exe" goto venv_ok
 call :trouver_python
@@ -49,44 +49,65 @@ echo   Installation de Python...
 winget install -e --id Python.Python.3.12 --scope user --accept-package-agreements --accept-source-agreements --silent
 call :trouver_python
 if defined PY goto py_ok
-echo   Python introuvable : Jarvis va utiliser la voix d'Edge (c'est correct aussi).
+echo   Python introuvable : Jarvis va utiliser la voix et l'ecoute d'Edge.
 goto voix_fin
 :py_ok
 echo   Python : %PY%
 "%PY%" -m venv .venv
 if not exist ".venv\Scripts\python.exe" (
-  echo   Impossible de preparer Python : Jarvis va utiliser la voix d'Edge.
+  echo   Impossible de preparer Python : Jarvis va utiliser la voix et l'ecoute d'Edge.
   goto voix_fin
 )
 :venv_ok
 
-rem --- 4. Voix
-echo [4/7] Voix quebecoise
+rem --- 4. Voix et oreilles : voix quebecoise + Whisper (comprend la voix, sur l'ordi, gratuit)
+echo [4/7] Voix quebecoise et Whisper
 ".venv\Scripts\python.exe" -m pip install --upgrade pip -q --disable-pip-version-check
-".venv\Scripts\python.exe" -m pip install edge-tts -q --disable-pip-version-check
-if errorlevel 1 echo   La voix n'a pas pu s'installer : Jarvis va utiliser la voix d'Edge.
+".venv\Scripts\python.exe" -m pip install edge-tts faster-whisper -q --disable-pip-version-check
+if errorlevel 1 echo   La voix ou Whisper n'a pas pu s'installer : Jarvis va utiliser ceux d'Edge.
+rem Whisper choisit tout seul : le gros modele avec une carte NVIDIA, le petit sur le processeur seul
+rem (mesure : le gros prend ~6 s par phrase sur un processeur, moins d'une seconde sur une carte NVIDIA)
+".venv\Scripts\python.exe" -c "from faster_whisper import WhisperModel; WhisperModel('small', device='cpu', compute_type='int8')"
+if errorlevel 1 echo   Whisper n'est pas pret : Jarvis va utiliser l'ecoute d'Edge pour l'instant.
+where nvidia-smi >nul 2>nul
+if errorlevel 1 goto voix_fin
+echo   Carte NVIDIA trouvee : Whisper va s'en servir. Telechargement d'environ 2,5 Go, une seule fois...
+".venv\Scripts\python.exe" -m pip install nvidia-cublas-cu12 -q --disable-pip-version-check
+".venv\Scripts\python.exe" -c "from faster_whisper import WhisperModel; WhisperModel('large-v3-turbo', device='cpu', compute_type='int8')"
 :voix_fin
 
-rem --- 5. ChatGPT (Codex)
-echo [5/7] ChatGPT (Codex)
-where codex >nul 2>nul
-if errorlevel 1 call npm install -g @openai/codex --silent
-call codex login status >nul 2>nul
-if not errorlevel 1 goto login_ok
-echo.
-echo   Une page Internet va s'ouvrir : connecte-toi avec le compte ChatGPT de papa.
-echo.
-call codex login
-:login_ok
+rem --- 5. Claude, le cerveau de Jarvis
+echo [5/7] Claude
+rem Claude a besoin de Git pour Windows
+where git >nul 2>nul
+if not errorlevel 1 goto git_ok
+if exist "%ProgramFiles%\Git\bin\bash.exe" goto git_ok
+echo   Installation de Git...
+winget install -e --id Git.Git --accept-package-agreements --accept-source-agreements --silent
+:git_ok
+where claude >nul 2>nul
+if errorlevel 1 call npm install -g @anthropic-ai/claude-code --silent
 
 rem --- Reglages de depart
 if not exist config.json (
-  > config.json echo {"nom": "", "cerveau": "auto-chatgpt", "reconnaissance": "navigateur"}
+  > config.json echo {"nom": "", "cerveau": "claude", "reconnaissance": "auto", "versionReglages": 2}
 )
 
-rem --- 6. Test
-echo [6/7] Test de ChatGPT (30 a 60 secondes)
-node outils\test-codex.js
+rem --- 6. Test : Claude repond-il ?
+echo [6/7] Test de Claude (30 a 60 secondes)
+node outils\test-claude.js
+if not errorlevel 2 goto claude_ok
+echo.
+echo   Claude n'est pas encore connecte. Il va s'ouvrir dans cette fenetre :
+echo     1. Choisis les couleurs avec Entree.
+echo     2. Choisis "Claude account with subscription".
+echo     3. Connecte-toi dans la page Internet avec le compte Claude de papa.
+echo     4. Quand c'est fini, tape  /exit  puis Entree.
+echo.
+pause
+call claude
+node outils\test-claude.js
+:claude_ok
 
 rem --- 7. Raccourci
 echo [7/7] Icones JARVIS (Bureau, menu Demarrer, demarrage de l'ordi)

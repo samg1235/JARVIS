@@ -3,7 +3,9 @@
 # ({"id", "fichier"}), transcrit le WAV (16 kHz mono), répond une ligne JSON :
 # {"id", "ok", "texte", "confiance", "volume", "rejet"}.
 # Mac (Apple Silicon) : mlx-whisper, très rapide. Ailleurs : faster-whisper.
+import glob
 import json
+import os
 import re
 import sys
 
@@ -18,7 +20,19 @@ import wave
 
 import numpy as np
 
-MODELE = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else "large-v3-turbo"
+# « auto » : le gros modèle s'il y a une carte graphique (ou un Mac Apple Silicon), un plus petit sur le processeur seul
+# (mesuré : large-v3-turbo prend ~6 s par phrase sur un bon processeur de portable, ~0,8 s sur une petite carte NVIDIA)
+DEMANDE = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else "auto"
+MODELE_CPU = "small"
+
+
+def modele_pour(appareil):
+    if DEMANDE != "auto":
+        return DEMANDE
+    return MODELE_CPU if appareil == "cpu" else "large-v3-turbo"
+
+
+MODELE = modele_pour("apple")
 INVITE = sys.argv[2] if len(sys.argv) > 2 else ""
 # "auto" : Whisper détecte la langue de chaque phrase (français OU anglais) ; "fr" : toujours français
 LANGUE = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else "auto"
@@ -84,9 +98,29 @@ try:
     moteur = "mlx-whisper"
 except ImportError:
     try:
+        # Windows : les bibliothèques NVIDIA installées par pip (si présentes) doivent être trouvables
+        if sys.platform == "win32":
+            import site
+            for base in site.getsitepackages():
+                for d in glob.glob(os.path.join(base, "nvidia", "*", "bin")):
+                    os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+                    try:
+                        os.add_dll_directory(d)
+                    except Exception:
+                        pass
+        import ctranslate2
         from faster_whisper import WhisperModel  # Windows / Linux
 
-        modele = WhisperModel(MODELE, device="auto", compute_type="int8")
+        # Processeur : la moitié des cœurs (entre 4 et 8), sinon Whisper laisse l'ordi à moitié vide
+        FILS = max(4, min(8, (os.cpu_count() or 8) // 2))
+        modele = None
+        appareil = "cpu"
+
+        def charger(app):
+            global modele, appareil, MODELE
+            MODELE = modele_pour(app)
+            modele = WhisperModel(MODELE, device=app, compute_type="float16" if app == "cuda" else "int8", cpu_threads=FILS)
+            appareil = app
 
         def segments(audio, langue):
             segs, info = modele.transcribe(
@@ -128,14 +162,31 @@ def transcrire(audio):
     return {"texte": texte, "confiance": confiance, "volume": volume, "rejet": ""}
 
 
-# Charger le modèle tout de suite (premier lancement : téléchargement)
+# Charger le modèle tout de suite (premier lancement : téléchargement).
+# faster-whisper : la carte graphique NVIDIA si elle marche, sinon le processeur.
 try:
-    transcrire(np.zeros(16000, dtype=np.float32))
+    if moteur == "faster-whisper":
+        essais = (["cuda"] if ctranslate2.get_cuda_device_count() > 0 else []) + ["cpu"]
+        for i, app in enumerate(essais):
+            try:
+                charger(app)
+                transcrire(np.zeros(16000, dtype=np.float32))
+                break
+            except Exception:
+                if i == len(essais) - 1:
+                    raise
+    else:
+        appareil = "apple"
+        transcrire(np.zeros(16000, dtype=np.float32))
+    # Vitesse de cet ordi : une transcription « vide » (le minimum que coûte chaque transcription)
+    t0 = time.time()
+    transcrire(np.zeros(16000 * 3, dtype=np.float32))
+    calcul_ms = round((time.time() - t0) * 1000)
 except Exception as e:
     repondre({"pret": False, "erreur": str(e)})
     sys.exit(1)
 
-repondre({"pret": True, "moteur": moteur, "modele": MODELE})
+repondre({"pret": True, "moteur": moteur, "modele": MODELE, "appareil": appareil, "calcul_ms": calcul_ms})
 
 for ligne in sys.stdin:
     ligne = ligne.strip()

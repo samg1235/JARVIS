@@ -58,6 +58,7 @@
       <div class="boutons-bob" id="boutons">
         <button class="bouton" id="btnA"></button>
         <button class="bouton" id="btnB"></button>
+        <button class="bouton" id="btnC"></button>
       </div>
 
       <div class="activite" id="activite"></div>
@@ -82,7 +83,6 @@
 
   <!-- Minuteurs et rappels -->
   <div class="minuteurs" id="minuteurs"></div>
-  <div class="credits-alerte" id="creditsAlerte" hidden></div>
 
   <!-- Musique et vidéos (YouTube) -->
   <div class="lecteur" id="lecteur" hidden>
@@ -147,21 +147,11 @@
         </label>
       </div>
 
-      <div class="credits-reglages" id="creditsReglages"></div>
-
       <label>Pause avant qu'il réponde (secondes de silence)
         <input name="pauseSec" type="number" step="0.5" min="0.5" max="8">
       </label>
 
       <div class="deux">
-        <label id="choixCerveau">Qui répond ?
-          <select name="cerveau">
-            <option value="auto-claude">Claude (ChatGPT si plus de crédits)</option>
-            <option value="auto-chatgpt">ChatGPT (Claude si plus de crédits)</option>
-            <option value="claude">Claude seulement</option>
-            <option value="chatgpt">ChatGPT seulement</option>
-          </select>
-        </label>
         <label id="choixEcoute">Comment Jarvis t'entend
           <select name="reconnaissance">
             <option value="auto">Whisper, sur l'ordi</option>
@@ -199,6 +189,7 @@
         <div class="deux">
           <label class="si-whisper">Modèle Whisper
             <select name="sttModele">
+              <option value="auto">Automatique (selon l'ordi)</option>
               <option value="large-v3-turbo">Large v3 turbo</option>
               <option value="medium">Medium</option>
               <option value="small">Small</option>
@@ -210,34 +201,21 @@
         </div>
         <label class="si-whisper">Langue de l'écoute (Whisper)
           <select name="langueEcoute">
-            <option value="auto">Français ou anglais (détecte chaque phrase)</option>
-            <option value="fr">Toujours français</option>
+            <option value="fr">Toujours français (le plus rapide)</option>
+            <option value="auto">Français ou anglais (2 fois plus lent)</option>
           </select>
         </label>
         <label>Mots à bien reconnaître (séparés par des virgules)
           <textarea name="vocabulaire" rows="2"></textarea>
         </label>
-        <div class="deux">
-          <label>Réflexion de ChatGPT
-            <select name="reflexion">
-              <option value="minimal">Minimale</option>
-              <option value="low">Basse</option>
-              <option value="medium">Moyenne</option>
-              <option value="high">Haute</option>
-            </select>
-          </label>
-          <label>Fermer après (s de silence, 0 = jamais)
-            <input name="fermetureAutoSec" type="number" min="0" step="10">
-          </label>
-        </div>
+        <label>Fermer après (s de silence, 0 = jamais)
+          <input name="fermetureAutoSec" type="number" min="0" step="10">
+        </label>
         <label>Voix du navigateur
           <select name="voix" id="choixVoix"></select>
         </label>
         <label>Dossiers que Jarvis peut consulter (un par ligne)
           <textarea name="dossiers" rows="2" placeholder="C:\Users\nom\Documents\Plans"></textarea>
-        </label>
-        <label>Modèle ChatGPT (vide = par défaut)
-          <input name="modele">
         </label>
       </details>
 

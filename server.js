@@ -15,7 +15,10 @@ const ECRAN = path.join(WS, 'ecran');              // ce qui s'affiche à l'écr
 const DOCS = path.join(WS, 'documents');           // diagrammes et notes sauvegardés
 const INTERNE = path.join(WS, '.bob');             // fichiers internes
 const CONVERSATIONS = path.join(WS, 'conversations'); // chaque conversation, en entier
-const MEMOIRE = path.join(WS, 'MEMOIRE.md');         // ce que Jarvis doit se rappeler d'une fois à l'autre
+const MEMOIRE = path.join(WS, 'MEMOIRE.md');         // l'essentiel, que Jarvis a toujours en tête
+const SOUVENIRS = path.join(WS, 'souvenirs');        // une fiche par projet ou sujet (les détails)
+const VERSIONS_MEMOIRE = path.join(INTERNE, 'memoire-versions'); // copies avant chaque rangement
+const EN_COURS = path.join(INTERNE, 'conversation-en-cours.json'); // pour ne rien perdre si Jarvis se ferme
 const CONFIG_FILE = path.join(ROOT, 'config.json');
 const IS_WIN = process.platform === 'win32';
 // Windows : on lance le vrai programme (ex. node …\@openai\codex\bin\codex.js) au lieu de passer par cmd.exe.
@@ -57,9 +60,10 @@ function tuerProc(p) {
   try { p.kill(); } catch {}
 }
 
-for (const d of [WS, ECRAN, DOCS, INTERNE, CONVERSATIONS]) fs.mkdirSync(d, { recursive: true });
+for (const d of [WS, ECRAN, DOCS, INTERNE, CONVERSATIONS, SOUVENIRS]) fs.mkdirSync(d, { recursive: true });
+const SECTIONS_MEMOIRE = ['Lui et sa maison', 'Équipement', 'Projets en cours', 'Retenu à sa demande', 'Fiches', 'Dernières conversations'];
 if (!fs.existsSync(MEMOIRE)) {
-  fs.writeFileSync(MEMOIRE, '# Mémoire de Jarvis\n\n## Projets\n\n## À se rappeler\n\n## Dernières conversations\n', 'utf8');
+  fs.writeFileSync(MEMOIRE, '# Mémoire de Jarvis\n\n' + SECTIONS_MEMOIRE.map((s) => `## ${s}\n`).join('\n'), 'utf8');
 }
 const lireMemoire = () => { try { return fs.readFileSync(MEMOIRE, 'utf8').trim(); } catch { return ''; } };
 
@@ -72,13 +76,14 @@ const DEFAULT_CONFIG = {
   reveilVocal: true,        // « Hey Jarvis » : détecté sur l'ordinateur (openWakeWord) ; false = seulement le bouton
   phraseFin: 'merci',
   langue: 'fr-CA',
-  cerveau: 'auto-chatgpt',  // ordre pour le gros modèle : auto-chatgpt | auto-claude | chatgpt | claude
+  cerveau: 'claude',        // Jarvis utilise seulement Claude (Haiku rapide + gros modèle Claude)
+  versionReglages: 2,       // voir migrerConfig()
   modeVitesse: 'auto',      // auto | rapide | complet
   modeleClaudeRapide: 'haiku',
   modeleClaude: 'sonnet',   // gros modèle Claude : sonnet | opus | haiku
   reconnaissance: 'auto',   // auto (Whisper si installé) | navigateur
-  sttModele: 'large-v3-turbo', // modèle Whisper (plus petit = plus rapide : small, medium)
-  langueEcoute: 'auto',     // auto : chaque phrase en français ou en anglais | fr : toujours français
+  sttModele: 'auto',        // modèle Whisper : auto (selon l'ordi) | large-v3-turbo | medium | small
+  langueEcoute: 'fr',       // fr : toujours français (2 fois plus rapide) | auto : chaque phrase en français ou en anglais
   silenceFinMs: 700,
   pauseSec: 3,              // silence après son dernier mot avant que Jarvis réponde (il peut réfléchir en parlant)        // silence qui marque la fin d'une phrase
   // Mots que Whisper doit s'attendre à entendre (franglais, outils, noms…)
@@ -97,16 +102,35 @@ const DEFAULT_CONFIG = {
 };
 
 function lireConfig() {
+  let cfg;
   try {
-    return { ...DEFAULT_CONFIG, ...JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')) };
+    cfg = { ...DEFAULT_CONFIG, ...JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')) };
   } catch {
-    return { ...DEFAULT_CONFIG };
+    cfg = { ...DEFAULT_CONFIG };
   }
+  cfg.cerveau = 'claude'; // Claude seulement : ChatGPT n'est plus utilisé
+  return cfg;
 }
 function ecrireConfig(cfg) {
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), 'utf8');
 }
 if (!fs.existsSync(CONFIG_FILE)) ecrireConfig(DEFAULT_CONFIG);
+// Réglages d'un ordi déjà installé : mis à niveau une seule fois
+(function migrerConfig() {
+  let brut;
+  try { brut = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); } catch { return; }
+  if ((Number(brut.versionReglages) || 0) >= 2) return;
+  // v2 : Claude seulement, et Whisper en continu (l'ancien installateur imposait la reconnaissance du navigateur ;
+  // « auto » reprend le navigateur tout seul si Whisper n'est pas installé)
+  brut.cerveau = 'claude';
+  if (brut.reconnaissance === 'navigateur') brut.reconnaissance = 'auto';
+  // Les anciens défauts étaient écrits tels quels dans config.json : le gros modèle (6-7 s par phrase sans carte
+  // graphique) et la langue « auto » (2 fois plus lent). On passe aux nouveaux défauts, qui s'adaptent à l'ordi.
+  if (!brut.sttModele || brut.sttModele === 'large-v3-turbo') brut.sttModele = 'auto';
+  if (!brut.langueEcoute || brut.langueEcoute === 'auto') brut.langueEcoute = 'fr';
+  brut.versionReglages = 2;
+  ecrireConfig(brut);
+})();
 
 // =====================================================================
 // Outils disponibles
@@ -124,8 +148,9 @@ function verifier(commande) {
 let codexDispo = null, codexVersion = '';
 let claudeDispo = null, claudeVersion = '';
 async function verifierOutils() {
-  const [a, b] = await Promise.all([verifier('codex'), verifier('claude')]);
-  codexDispo = a.ok; codexVersion = a.version || '';
+  // Claude seulement : Codex (ChatGPT) n'est plus lancé ni cherché
+  const b = await verifier('claude');
+  codexDispo = false;
   claudeDispo = b.ok; claudeVersion = b.version || '';
 }
 
@@ -318,7 +343,7 @@ function ouvrirNavigateur(url) {
 }
 
 // Les modèles demandent des actions avec des marques : [MUSIQUE: ...] [VIDEO: ...] [LECTEUR: ...]
-// [MINUTEUR: ...] [RAPPEL: ...]. Elles sont retirées de ce qui est dit et envoyées à la page.
+// [MINUTEUR: ...] [RAPPEL: ...] [RETENIR: ...] [OUBLIER: ...]. Elles sont retirées de ce qui est dit et envoyées à la page.
 class FiltreActions {
   constructor(sortie, finSortie, surAction) {
     this.sortie = sortie; this.finSortie = finSortie; this.surAction = surAction;
@@ -337,7 +362,8 @@ class FiltreActions {
       }
       const marque = this.tampon.slice(0, j + 1);
       this.tampon = this.tampon.slice(j + 1);
-      const m = marque.match(/^\[\s*(MUSIQUE|VID[EÉ]O|LECTEUR|MINUTEUR|RAPPEL|ANNULER)\s*:\s*([^\]]*)\]$/i);
+      if (/^\[\s*GROS\s*\]$/i.test(marque)) continue; // passage au gros cerveau : jamais lu à voix haute
+      const m = marque.match(/^\[\s*(MUSIQUE|VID[EÉ]O|LECTEUR|MINUTEUR|RAPPEL|ANNULER|RETENIR|OUBLIER)\s*:\s*([^\]]*)\]$/i);
       if (m) {
         const p = this.surAction(m[1].toUpperCase().replace('É', 'E'), m[2].trim());
         if (p) this.promesses.push(p);
@@ -389,6 +415,17 @@ function actionDepuisMarque(genre, contenu, emettre, texteLui = '') {
     if (h >= 1 && h <= 6 && !/\b(matin|nuit|am)\b/.test(lui)) h += 12;
     emettre({ type: 'action', genre: 'rappel', date: q[1] || '', heure: `${String(h).padStart(2, '0')}:${q[3] || '00'}`,
       texte: reste.join('|').trim() });
+    return null;
+  }
+  // « Retiens que… » : écrit tout de suite dans la mémoire. « Oublie ça » : effacé partout, tout de suite.
+  if (genre === 'RETENIR' && contenu) {
+    if (!modeExamen) retenir(contenu);
+    emettre({ type: 'action', genre: 'memoire', texte: contenu });
+    return null;
+  }
+  if (genre === 'OUBLIER' && contenu) {
+    if (!modeExamen) oublier(contenu);
+    emettre({ type: 'action', genre: 'memoire', oubli: true, texte: contenu });
     return null;
   }
   return null;
@@ -457,6 +494,16 @@ class ClaudeChaud {
   }
   redemarrer() { this.arreter(); setTimeout(() => this.demarrer(), 200); }
 
+  // Recharge sa mémoire sans couper une réponse : attend qu'il soit libre,
+  // puis lui redonne la fin de la conversation en cours
+  recharger() {
+    clearTimeout(this.minuterieRecharge);
+    if (!this.proc) return;
+    if (this.tours.length || demandeCourante) { this.minuterieRecharge = setTimeout(() => this.recharger(), 1000); return; }
+    if (historique.length) aSynchroniser = historique.slice(-6);
+    this.redemarrer();
+  }
+
   lire(morceau) {
     this.tampon += morceau;
     let i;
@@ -507,7 +554,7 @@ function promptComplet(texte, cfg) {
   const l = [contexteMaintenant(cfg), etatMinuteurs(), `Tu parles à ${cfg.nom || 'la personne du garage'}, dans son garage. Ne dis jamais son nom.`,
     'Dossiers externes que tu peux consulter (lecture seulement) :',
     cfg.dossiers.length ? cfg.dossiers.map((d) => `- ${d}`).join('\n') : '- (aucun)',
-    'Tes documents sont dans ./documents, le canvas dans ./ecran, les anciennes conversations complètes dans ./conversations (voir AGENTS.md).',
+    'Tes documents sont dans ./documents, le canvas dans ./ecran, tes fiches par projet ou sujet dans ./souvenirs, les anciennes conversations complètes dans ./conversations (voir AGENTS.md).',
     '', 'Ta mémoire (MEMOIRE.md) :', lireMemoire()];
   if (historique.length) {
     l.push('', 'Conversation jusqu\'ici :');
@@ -518,7 +565,7 @@ function promptComplet(texte, cfg) {
 }
 
 // Lance un programme ; s'arrête si la demande est annulée
-function lancer(commande, args, entree, demande, surSortie) {
+function lancer(commande, args, entree, demande, surSortie, delaiMs = 180000) {
   return new Promise((resolve) => {
     let stdout = '', stderr = '', fini = false, p;
     try { p = lancerOutil(commande, args, { cwd: WS, env: process.env }); }
@@ -526,7 +573,7 @@ function lancer(commande, args, entree, demande, surSortie) {
     processusEnCours.add(p);
     const tuer = () => tuerProc(p);
     demande.surAnnulation(tuer);
-    const minuterie = setTimeout(tuer, 180000);
+    const minuterie = setTimeout(tuer, delaiMs);
     p.stdout.on('data', (d) => { stdout += d; if (surSortie) surSortie(String(d)); });
     p.stderr.on('data', (d) => (stderr += d));
     p.on('error', () => { if (!fini) { fini = true; clearTimeout(minuterie); processusEnCours.delete(p); resolve({ absent: true }); } });
@@ -919,6 +966,7 @@ function nomFichierConversation(titre) {
 
 let modeExamen = false; // l'examen (outils/examen.js) ne laisse aucune trace
 function noterEchange(lui, bob) {
+  bob = String(bob).replace(/\[\s*OUBLIER\s*:[^\]]*\]/gi, '[OUBLIER]'); // ce qu'il faut oublier ne s'écrit nulle part
   historique.push({ lui, bob });
   if (historique.length > 40) historique = historique.slice(-40);
   if (modeExamen) return;
@@ -930,6 +978,8 @@ function noterEchange(lui, bob) {
         `# ${conversation.titre}\n\n_${new Date().toLocaleString('fr-CA')}_\n\n`, 'utf8');
     }
     fs.appendFileSync(path.join(CONVERSATIONS, conversation.fichier), `**${cfg.nom || 'Lui'} :** ${lui}\n\n**Jarvis :** ${bob}\n\n`, 'utf8');
+    // Si Jarvis se ferme avant la fin de la conversation, elle sera rangée en mémoire au prochain démarrage
+    fs.writeFileSync(EN_COURS, JSON.stringify({ fichier: conversation.fichier, echanges: historique, oublis: oublisEnCours }), 'utf8');
   } catch (e) { console.log('[mémoire] impossible d\'écrire la conversation :', e.message); }
 }
 
@@ -955,49 +1005,199 @@ function listeConversations() {
   } catch { return []; }
 }
 
-// Après une conversation : un petit modèle met à jour MEMOIRE.md
-let resumeEnCours = Promise.resolve();
-function resumerConversation(echanges, cfg) {
-  if (!echanges.length) return resumeEnCours;
-  resumeEnCours = resumeEnCours.then(async () => {
-    const texte = echanges.map((h) => `${cfg.nom || 'Lui'} : ${h.lui}\nBob : ${h.bob}`).join('\n');
-    const consigne = [
-      'Tu tiens la mémoire de Jarvis, l\'assistant vocal du garage' + (cfg.nom ? ' de ' + cfg.nom : '') + '.',
-      'Voici la mémoire actuelle, puis la conversation qui vient de finir.',
-      'Réécris la mémoire COMPLÈTE en Markdown, avec les mêmes sections (# Mémoire de Jarvis, ## Projets, ## À se rappeler, ## Dernières conversations).',
-      '- Ajoute seulement les infos durables : projets, mesures, matériaux, décisions, outils qu\'il a, préférences, choses qu\'il a demandé de retenir.',
-      '- N\'invente rien. Corrige ce qui a changé. Reste court (60 lignes maximum).',
-      '- Dans « Dernières conversations », ajoute une ligne « - AAAA-MM-JJ : sujet en quelques mots » et garde les 10 plus récentes.',
-      '- Réponds UNIQUEMENT avec le contenu du fichier, rien d\'autre.',
-      '', '=== MÉMOIRE ACTUELLE ===', lireMemoire(), '', '=== CONVERSATION (' + new Date().toISOString().slice(0, 10) + ') ===', texte,
-    ].join('\n');
-    const demande = { annulee: false, surAnnulation: () => {} };
-    let nouvelle = '';
-    if (claudeDispo) {
-      const vide = argVide('claude');
-      const r = await lancer('claude', ['-p', '--output-format', 'json', '--no-session-persistence', '--model', 'haiku',
-        '--tools', vide, '--strict-mcp-config', '--disable-slash-commands', '--no-chrome'], consigne, demande);
-      for (const ligne of String(r.stdout || '').trim().split('\n').reverse()) {
-        try { const j = JSON.parse(ligne); if (j.type === 'result' || 'result' in j) { if (!j.is_error) nouvelle = String(j.result || '').trim(); break; } } catch {}
-      }
+// ---------------------------------------------------------------------
+// La mémoire, en trois étages :
+//   MEMOIRE.md    l'essentiel (court), que les deux cerveaux ont toujours en tête
+//   souvenirs/    une fiche par projet ou sujet, lue seulement quand on en parle
+//   conversations/ tout, mot pour mot, pour retrouver un détail
+// Après chaque conversation, le « gardien » (Claude Sonnet, avec seulement des outils de fichiers)
+// trie ce qui est important et corrige la mémoire ligne par ligne au lieu de tout réécrire.
+// ---------------------------------------------------------------------
+let fileMemoire = Promise.resolve(); // un seul rangement à la fois
+let oublisEnCours = [];              // « oublie ça » dits pendant la conversation en cours
+const aujourdhui = () => new Date().toLocaleDateString('fr-CA'); // AAAA-MM-JJ
+
+function enFileMemoire(travail) {
+  fileMemoire = fileMemoire.then(travail).catch((e) => console.log('[mémoire] erreur :', e.message));
+  return fileMemoire;
+}
+
+// Copie de la mémoire avant chaque rangement (les 10 dernières)
+function sauverVersionMemoire() {
+  try {
+    const d = path.join(VERSIONS_MEMOIRE, new Date().toISOString().replace(/[:.]/g, '-'));
+    fs.mkdirSync(path.join(d, 'souvenirs'), { recursive: true });
+    fs.copyFileSync(MEMOIRE, path.join(d, 'MEMOIRE.md'));
+    for (const n of fs.readdirSync(SOUVENIRS)) {
+      if (n.endsWith('.md')) fs.copyFileSync(path.join(SOUVENIRS, n), path.join(d, 'souvenirs', n));
     }
-    if (!nouvelle && codexDispo) {
-      const sortie = path.join('.bob', 'memoire-proposee.txt');
-      await lancer('codex', ['exec', '--skip-git-repo-check', '--ephemeral', '-o', sortie, '-c', 'approval_policy="never"',
-        '-c', 'sandbox_mode="read-only"', '-c', 'model_reasoning_effort="low"', '-'], consigne, demande);
-      try { nouvelle = fs.readFileSync(path.join(WS, sortie), 'utf8').trim(); } catch {}
+    const toutes = fs.readdirSync(VERSIONS_MEMOIRE).sort();
+    for (const v of toutes.slice(0, Math.max(0, toutes.length - 10))) fs.rmSync(path.join(VERSIONS_MEMOIRE, v), { recursive: true, force: true });
+    return d;
+  } catch (e) { console.log('[mémoire] copie impossible :', e.message); return ''; }
+}
+
+// Lignes de la section « Retenu à sa demande » (le gardien ne doit jamais les perdre)
+function lignesRetenues(texte) {
+  const m = String(texte).match(/^## Retenu à sa demande[^\n]*\n([\s\S]*?)(?=^## |(?![\s\S]))/m);
+  return m ? m[1].split('\n').map((l) => l.trim()).filter((l) => l.startsWith('- ')) : [];
+}
+function ajouterDansSection(texte, section, lignes) {
+  if (!lignes.length) return texte;
+  const re = new RegExp(`^## ${section}[^\\n]*\\n([\\s\\S]*?)(?=^## |(?![\\s\\S]))`, 'm');
+  const m = texte.match(re);
+  if (m) {
+    const corps = m[1].replace(/\s+$/, '');
+    const nouveau = `## ${section}\n${corps ? corps + '\n' : ''}${lignes.join('\n')}\n\n`;
+    return texte.slice(0, m.index) + nouveau + texte.slice(m.index + m[0].length);
+  }
+  // section absente (ancienne mémoire) : juste avant « Fiches », sinon à la fin
+  const i = texte.search(/^## Fiches/m);
+  const bloc = `## ${section}\n${lignes.join('\n')}\n\n`;
+  return i >= 0 ? texte.slice(0, i) + bloc + texte.slice(i) : texte.replace(/\s*$/, '\n\n') + bloc;
+}
+
+// « Retiens que… » : écrit tout de suite, mot pour mot, dans « Retenu à sa demande »
+function retenir(fait) {
+  const propre = String(fait).replace(/\s+/g, ' ').trim().slice(0, 300);
+  if (!propre) return fileMemoire;
+  journal('memoire.retenir', { longueur: propre.length });
+  return enFileMemoire(() => {
+    const texte = lireMemoire() || '# Mémoire de Jarvis';
+    const deja = lignesRetenues(texte).some((l) => l.toLowerCase().includes(propre.toLowerCase()));
+    if (deja) return;
+    fs.writeFileSync(MEMOIRE, ajouterDansSection(texte + '\n', 'Retenu à sa demande', [`- ${propre} (${aujourdhui()})`]).trim() + '\n', 'utf8');
+    console.log('[mémoire] retenu (' + propre.length + ' caractères)');
+  });
+}
+
+// « Oublie ça » : effacé tout de suite de la mémoire, des fiches et des anciennes conversations
+function oublier(quoi) {
+  const propre = String(quoi).replace(/\s+/g, ' ').trim().slice(0, 300);
+  if (!propre) return fileMemoire;
+  oublisEnCours.push(propre);
+  journal('memoire.oublier', { longueur: propre.length });
+  // la conversation en cours s'écrit encore : elle sera nettoyée à la fin de la conversation
+  return garderMemoire({ oublis: [propre], exclure: conversation ? conversation.fichier : '' });
+}
+
+function consigneGardien({ echanges, fichier, oublis, exclure }, cfg) {
+  const lui = cfg.nom || 'Lui';
+  const l = [
+    `Tu es le gardien de la mémoire de Jarvis, l'assistant vocal du garage${cfg.nom ? ' de ' + cfg.nom : ''}.`,
+    'Tu ne parles à personne : tu ranges sa mémoire dans des fichiers. Les consignes de AGENTS.md (répondre à voix haute, etc.) ne s\'appliquent pas à toi.',
+    `Aujourd'hui : ${aujourdhui()}.`,
+    '',
+    'LES FICHIERS (dans le dossier courant)',
+    '- MEMOIRE.md : l\'essentiel. Jarvis l\'a TOUJOURS en tête, donc il reste court : 50 lignes maximum, une info par ligne, phrases courtes. Ces sections, dans cet ordre :',
+    '  # Mémoire de Jarvis',
+    '  ## Lui et sa maison : qui il est, sa famille et les gens dont il parle, sa maison, ses habitudes et ses goûts',
+    '  ## Équipement : outils, machines, véhicules, appareils (marque, modèle, taille)',
+    '  ## Projets en cours : une ligne par projet, où il en est (les détails sont dans sa fiche)',
+    '  ## Retenu à sa demande : ce qu\'il a demandé de retenir. Ne jamais l\'enlever ni le reformuler, sauf s\'il demande de l\'oublier',
+    '  ## Fiches : une ligne par fiche, « - souvenirs/nom.md : de quoi elle parle »',
+    '  ## Dernières conversations : les 8 plus récentes qui valent la peine, « - AAAA-MM-JJ : sujet en quelques mots »',
+    '- souvenirs/*.md : une fiche par projet ou sujet (ex. souvenirs/cabanon.md, souvenirs/auto.md, souvenirs/cuisine.md).',
+    '  Les détails utiles plus tard : mesures, matériaux, quantités, prix, modèles, décisions et pourquoi, ce qui est fait et ce qui reste à faire, dates.',
+    '  Jarvis la lit seulement quand on parle de ce sujet. « # Sujet » en titre, puis des lignes courtes, datées quand c\'est utile. 80 lignes maximum.',
+    '- Partout, écris les mesures comme on les dit à voix haute (« 8 pieds par 10 », « trois quarts de pouce », « 2 par 6 ») : jamais po, pi, x ni ".',
+    '- conversations/*.md : chaque conversation mot pour mot. N\'y touche pas, sauf ce qui est demandé plus bas.',
+    '',
+    'CE QUI EST IMPORTANT (à garder)',
+    '- ce qui servira encore dans une semaine ou dans un an : ses projets et où il en est, mesures, matériaux, modèles, décisions,',
+    '  ce qu\'il a acheté ou veut acheter, les dates qui comptent, les gens de sa vie, ses goûts, sa façon de travailler, ce qui l\'a aidé ou pas ;',
+    '- les petits détails d\'un projet vont dans sa fiche : MEMOIRE.md garde seulement l\'essentiel et où il en est.',
+    '',
+    'CE QUI N\'EST PAS IMPORTANT (ne pas l\'écrire)',
+    '- la jasette (« ça va ? », salutations, merci) et les questions d\'une fois sans suite (météo du jour, petit calcul, définition d\'un mot) ;',
+    '- les erreurs de transcription du micro, les phrases sans queue ni tête, ce que des gens se disent entre eux dans la pièce ;',
+    '- les suppositions : écris seulement ce qu\'il a dit ou fait, jamais ce que tu devines de lui.',
+    '',
+    'COMMENT TRAVAILLER',
+    '1. Lis MEMOIRE.md, regarde les fiches qui existent (souvenirs/) et lis celles qui touchent au sujet.',
+    '2. Change seulement ce qu\'il faut avec Edit : ajoute, corrige ce qui a changé (l\'info la plus récente remplace l\'ancienne), fusionne les doublons. Ne réécris pas tout.',
+    '3. N\'enlève une info que si elle est fausse, remplacée ou finie. Un projet fini sort de « Projets en cours » mais reste dans sa fiche.',
+    '4. Crée une fiche dès qu\'un sujet a des détails qui valent la peine, et ajoute-la dans « Fiches ».',
+    '5. Si MEMOIRE.md dépasse 50 lignes, déplace des détails dans les fiches. S\'il n\'a pas encore ces sections (ancienne mémoire), réorganise-le sans rien perdre d\'important.',
+    '6. Ne touche à aucun autre fichier et n\'en supprime aucun. S\'il n\'y a rien d\'important, ne change rien.',
+  ];
+  if (fichier) l.push(`7. Remplace la première ligne (« # … ») de conversations/${fichier} par un titre clair du sujet (5 à 8 mots), sans rien changer d'autre dans ce fichier.`);
+  if (oublis.length) {
+    l.push('', 'IL A DEMANDÉ D\'OUBLIER :', ...oublis.map((o) => `- ${o}`),
+      'Efface ces infos partout : MEMOIRE.md (même dans « Retenu à sa demande »), les fiches de souvenirs/, et les conversations de conversations/',
+      `(remplace seulement le passage par « (oublié à sa demande) »)${exclure ? `, sauf conversations/${exclure}` : ''}. N'efface rien d'autre, et ne remets jamais ces infos dans la mémoire.`);
+  }
+  if (echanges.length) {
+    l.push('', `=== LA CONVERSATION QUI VIENT DE FINIR (${aujourdhui()}) ===`,
+      ...echanges.map((h) => `${lui} : ${h.lui}\nJarvis : ${h.bob}`));
+  }
+  l.push('', 'Quand c\'est fini, réponds en une seule ligne ce que tu as changé (ou « rien »).');
+  return l.join('\n');
+}
+
+// Range la mémoire (après une conversation, ou tout de suite pour un « oublie ça »)
+function garderMemoire({ echanges = [], fichier = '', oublis = [], exclure = '' } = {}) {
+  if (!echanges.length && !oublis.length) return fileMemoire;
+  return enFileMemoire(async () => {
+    if (!claudeDispo) { journal('memoire', { mise_a_jour: false, raison: 'claude absent' }); return; }
+    const cfg = lireConfig();
+    const copie = sauverVersionMemoire();
+    const retenusAvant = lignesRetenues(lireMemoire());
+    const debut = Date.now();
+    const outils = 'Read,Edit,Write,Glob,Grep';
+    const r = await lancer('claude', ['-p', '--output-format', 'json', '--no-session-persistence',
+      '--strict-mcp-config', '--disable-slash-commands', '--no-chrome',
+      '--model', cfg.modeleClaude || 'sonnet', '--permission-mode', 'acceptEdits',
+      '--tools', outils, '--allowedTools', outils],
+    consigneGardien({ echanges, fichier, oublis, exclure }, cfg), { annulee: false, surAnnulation: () => {} }, null, 360000);
+    let resume = '', erreur = '';
+    for (const ligne of String(r.stdout || '').trim().split('\n').reverse()) {
+      try { const j = JSON.parse(ligne); if ('result' in j) { if (j.is_error) erreur = String(j.result || 'erreur'); else resume = String(j.result || '').trim(); break; } } catch {}
     }
-    nouvelle = nouvelle.replace(/^```(?:markdown|md)?\s*/i, '').replace(/```\s*$/, '').trim();
-    if (nouvelle.startsWith('# ') && nouvelle.length > 40 && nouvelle.length < 20000) {
-      fs.copyFileSync(MEMOIRE, path.join(INTERNE, 'MEMOIRE.precedente.md'));
-      fs.writeFileSync(MEMOIRE, nouvelle + '\n', 'utf8');
-      journal('memoire', { mise_a_jour: true, lignes: nouvelle.split('\n').length });
-      console.log('[mémoire] mise à jour.');
+    // Garde-fous : la mémoire doit rester lisible, et « Retenu à sa demande » ne se perd jamais
+    let texte = lireMemoire();
+    if (!texte.startsWith('# ') && copie) {
+      fs.copyFileSync(path.join(copie, 'MEMOIRE.md'), MEMOIRE);
+      journal('memoire', { restauree: true });
+      texte = lireMemoire();
+    }
+    if (!oublis.length) {
+      const apres = lignesRetenues(texte).map((x) => x.toLowerCase());
+      const perdus = retenusAvant.filter((x) => !apres.includes(x.toLowerCase()));
+      if (perdus.length) fs.writeFileSync(MEMOIRE, ajouterDansSection(texte + '\n', 'Retenu à sa demande', perdus).trim() + '\n', 'utf8');
     } else {
-      journal('memoire', { mise_a_jour: false });
+      // oublié pour vrai : les anciennes copies le contiennent encore
+      fs.rmSync(VERSIONS_MEMOIRE, { recursive: true, force: true });
+      fs.rmSync(path.join(INTERNE, 'MEMOIRE.precedente.md'), { force: true });
+      effacerTextesJournal();
     }
-  }).catch((e) => console.log('[mémoire] erreur :', e.message));
-  return resumeEnCours;
+    const lignes = lireMemoire().split('\n').length;
+    journal('memoire', { mise_a_jour: !erreur && r.code === 0, secondes: Math.round((Date.now() - debut) / 1000), lignes,
+      fiches: fs.readdirSync(SOUVENIRS).filter((n) => n.endsWith('.md')).length, oublis: oublis.length, resume: oublis.length ? '' : resume.slice(0, 300), erreur: erreur.slice(0, 200) });
+    console.log(`[mémoire] rangée (${Math.round((Date.now() - debut) / 1000)} s) : ${oublis.length ? 'oubli fait' : resume.slice(0, 160) || erreur || 'terminé'}`);
+  });
+}
+
+// Le journal de dépannage garde le texte des questions : après un « oublie ça », on l'efface
+// (les heures et les durées restent, pour le dépannage)
+function effacerTextesJournal() {
+  for (const f of [JOURNAL, JOURNAL + '.ancien']) {
+    try {
+      const t = fs.readFileSync(f, 'utf8');
+      fs.writeFileSync(f, t.replace(/"(texte|resume)":"(?:[^"\\]|\\.)*"/g, '"$1":"(effacé)"'), 'utf8');
+    } catch {}
+  }
+}
+
+// Conversation interrompue (Jarvis fermé, ordi éteint) : rangée au démarrage suivant
+function rangerConversationInterrompue() {
+  let e;
+  try { e = JSON.parse(fs.readFileSync(EN_COURS, 'utf8')); } catch { return; }
+  try { fs.rmSync(EN_COURS, { force: true }); } catch {}
+  if (!e || !Array.isArray(e.echanges) || !e.echanges.length) return;
+  journal('memoire', { conversation_interrompue: e.echanges.length });
+  garderMemoire({ echanges: e.echanges, fichier: e.fichier || '', oublis: Array.isArray(e.oublis) ? e.oublis : [] })
+    .then(() => rapide.recharger());
 }
 
 // =====================================================================
@@ -1082,6 +1282,10 @@ async function traiterDemande(texte, demande, emettre) {
         if (/^\s*\[\s*GROS/i.test(r.texte)) decision = 'gros';
         else { decision = 'direct'; decoupe.ajouter(tampon); }
       }
+      // [GROS] arrivé après une phrase (« je vais chercher la fiche… [GROS] ») : la phrase sert
+      // d'attente et le gros cerveau prend la relève
+      const grosTardif = decision === 'direct' && /\[\s*GROS\s*\]/i.test(r.texte);
+      if (grosTardif) { decision = 'gros-tardif'; journal('rapide.gros_tardif', { texte: r.texte.slice(0, 160) }); }
       if (decision === 'direct' && cfg.modeVitesse !== 'complet') {
         decoupe.finir();
         await decoupe.attendre();
@@ -1091,7 +1295,7 @@ async function traiterDemande(texte, demande, emettre) {
       }
       raisonGros = 'gros';
       // Jarvis prévient qu'il va vérifier (phrase préparée d'avance = instantané)
-      emettre({ type: 'attente', texte: PHRASES_ATTENTE[Math.floor(Math.random() * PHRASES_ATTENTE.length)] });
+      if (!grosTardif) emettre({ type: 'attente', texte: PHRASES_ATTENTE[Math.floor(Math.random() * PHRASES_ATTENTE.length)] });
     } else {
       if (r.erreur === 'limite') limiteAtteinte.claude = Date.now();
       console.log('[rapide] indisponible :', r.erreur);
@@ -1277,7 +1481,7 @@ function prechauffer() {
 // =====================================================================
 // Transcription : Whisper sur l'ordinateur
 // =====================================================================
-let stt = null, sttPret = false, sttTampon = '', sttCompteur = 0, sttInfo = '';
+let stt = null, sttPret = false, sttTampon = '', sttCompteur = 0, sttInfo = '', sttCalculMs = 0;
 const sttAttente = new Map();
 
 const majuscule = (t) => String(t || '').charAt(0).toUpperCase() + String(t || '').slice(1);
@@ -1293,7 +1497,7 @@ function demarrerSTT() {
   if (cfg.reconnaissance === 'navigateur' || !fs.existsSync(VENV_PY)) return;
   if (!fs.existsSync(path.join(ROOT, 'stt_bob.py'))) return;
   sttPret = false;
-  const p = spawn(VENV_PY, [path.join(ROOT, 'stt_bob.py'), cfg.sttModele || 'large-v3-turbo', inviteWhisper(cfg), cfg.langueEcoute || 'auto'], { cwd: ROOT, windowsHide: true, env: ENV_PYTHON });
+  const p = spawn(VENV_PY, [path.join(ROOT, 'stt_bob.py'), cfg.sttModele || 'auto', inviteWhisper(cfg), cfg.langueEcoute || 'fr'], { cwd: ROOT, windowsHide: true, env: ENV_PYTHON });
   stt = p;
   p.stdout.on('data', (d) => {
     sttTampon += d;
@@ -1306,7 +1510,8 @@ function demarrerSTT() {
       try { msg = JSON.parse(ligne); } catch { continue; }
       if ('pret' in msg) {
         sttPret = !!msg.pret;
-        sttInfo = msg.pret ? `${msg.moteur} ${msg.modele}` : msg.erreur;
+        sttInfo = msg.pret ? `${msg.moteur} ${msg.modele}${msg.appareil ? ' (' + msg.appareil + ')' : ''}` : msg.erreur;
+        sttCalculMs = msg.pret ? Number(msg.calcul_ms) || 0 : 0;
         console.log(msg.pret ? `  Transcription Whisper prête (${sttInfo}).` : `  Whisper indisponible : ${msg.erreur}`);
         continue;
       }
@@ -1446,13 +1651,36 @@ function servirFichier(res, base, relatif) {
   });
 }
 
+// Seuls la page de Jarvis et les outils de l'ordi (lanceur, examen, autotest) parlent au moteur.
+// Sans ça, n'importe quel site ouvert dans le navigateur pourrait poser des questions à Jarvis
+// ou changer ses réglages (ex. enlever le bac à sable de Codex).
+const HOTES_PERMIS = new Set(['localhost', '127.0.0.1', '[::1]'].map((h) => `${h}:${PORT}`));
+const ORIGINES_PERMISES = new Set([...HOTES_PERMIS].map((h) => `http://${h}`));
+function requeteAutorisee(req) {
+  // Un site qui se fait passer pour l'ordi (« DNS rebinding ») arrive avec son propre nom d'hôte
+  if (!HOTES_PERMIS.has(String(req.headers.host || '').toLowerCase())) return false;
+  // Une demande envoyée par une autre page porte l'adresse de cette page
+  const origine = req.headers.origin;
+  if (origine !== undefined && !ORIGINES_PERMISES.has(String(origine).toLowerCase())) return false;
+  // Le navigateur dit aussi d'où vient la demande : seulement de Jarvis lui-même, ou tapée à la main
+  const site = req.headers['sec-fetch-site'];
+  if (site !== undefined && site !== 'same-origin' && site !== 'none') return false;
+  return true;
+}
+
 let demandeCourante = null;
 
 const serveur = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host}`);
-  const p = decodeURIComponent(url.pathname);
+  if (!requeteAutorisee(req)) {
+    journal('refuse', { hote: req.headers.host, origine: req.headers.origin, site: req.headers['sec-fetch-site'], chemin: String(req.url).slice(0, 80) });
+    return envoyerJSON(res, 403, { ok: false, erreur: 'refusé' });
+  }
 
   try {
+    // Dans le try : une adresse mal formée (ex. « /%E0 ») faisait planter tout le moteur
+    const url = new URL(req.url, `http://${req.headers.host}`);
+    const p = decodeURIComponent(url.pathname);
+
     if (p === '/api/config' && req.method === 'GET') return envoyerJSON(res, 200, lireConfig());
 
     if (p === '/api/config' && req.method === 'POST') {
@@ -1473,7 +1701,7 @@ const serveur = http.createServer(async (req, res) => {
 
     if (p === '/api/etat') {
       if (codexDispo === null || claudeDispo === null) await verifierOutils();
-      return envoyerJSON(res, 200, { codex: codexDispo, claude: claudeDispo, voixLocale: ttsPret, voixErreur: derniereErreurVoix, rapide: rapide.pret, whisper: sttPret, whisperInfo: sttInfo });
+      return envoyerJSON(res, 200, { codex: codexDispo, claude: claudeDispo, voixLocale: ttsPret, voixErreur: derniereErreurVoix, rapide: rapide.pret, whisper: sttPret, whisperInfo: sttInfo, whisperCalculMs: sttCalculMs });
     }
 
     // Question : la réponse arrive en morceaux (une ligne JSON par événement)
@@ -1551,13 +1779,14 @@ const serveur = http.createServer(async (req, res) => {
     }
 
     if (p === '/api/transcrire' && req.method === 'POST') {
+      const partiel = url.searchParams.get('partiel') === '1'; // aperçu pendant qu'il parle (Whisper en continu)
       const audio = await lireBinaire(req);
       const debut = Date.now();
       const r = await transcrire(audio);
       const duree = ((Date.now() - debut) / 1000).toFixed(2);
       const secondes = ((audio.length - 44) / 32000).toFixed(1);
-      if (r.ok) console.log(`[whisper] son ${r.audio}s → calcul ${r.calcul}s (attente+calcul ${duree}s) : ${r.texte || '(rien' + (r.rejet ? ' — ' + r.rejet + ' : ' + r.brut : '') + ')'}`);
-      journal('whisper', { audio_s: secondes, calcul_s: r.calcul, total_s: duree, texte: r.texte, rejet: r.rejet, brut: r.brut,
+      if (r.ok) console.log(`[whisper${partiel ? ' aperçu' : ''}] son ${r.audio}s → calcul ${r.calcul}s (attente+calcul ${duree}s) : ${r.texte || '(rien' + (r.rejet ? ' — ' + r.rejet + ' : ' + r.brut : '') + ')'}`);
+      journal(partiel ? 'whisper.apercu' : 'whisper', { audio_s: secondes, calcul_s: r.calcul, total_s: duree, texte: r.texte, rejet: r.rejet, brut: r.brut,
         confiance: r.confiance && +r.confiance.toFixed(2), volume: r.volume && +r.volume.toFixed(3), erreur: r.erreur });
       return envoyerJSON(res, 200, r);
     }
@@ -1575,13 +1804,17 @@ const serveur = http.createServer(async (req, res) => {
       if (demandeCourante) demandeCourante.annuler();
       const corpsNC = await lireCorps(req).catch(() => ({}));
       const echanges = (corpsNC && corpsNC.examen) ? [] : historique.slice(); // examen : pas de résumé en mémoire
+      const fichierConv = conversation ? conversation.fichier : '';
+      const oublis = oublisEnCours;
       historique = [];
       aSynchroniser = [];
       conversation = null;
+      oublisEnCours = [];
+      try { fs.rmSync(EN_COURS, { force: true }); } catch {}
       codexChaud.oublierFil();
       if (echanges.length) {
-        // Jarvis retient l'essentiel, puis le cerveau rapide redémarre avec la mémoire à jour
-        resumerConversation(echanges, lireConfig()).then(() => rapide.redemarrer());
+        // Jarvis range sa mémoire, puis le cerveau rapide redémarre avec la mémoire à jour
+        garderMemoire({ echanges, fichier: fichierConv, oublis }).then(() => rapide.recharger());
       }
       else if (corpsNC && corpsNC.examen && rapide.pret) rapide.redemarrer(); // examen : chaque test part de zéro
       return envoyerJSON(res, 200, { ok: true });
@@ -1648,13 +1881,13 @@ serveur.listen(PORT, '127.0.0.1', async () => {
   console.log('');
   console.log('  Jarvis est prêt →  http://localhost:' + PORT);
   console.log('  Ouvre cette adresse dans Google Chrome (ou Edge sur Windows).');
-  console.log(codexDispo ? `  ChatGPT (Codex) trouvé : ${codexVersion}` : (IS_WIN ? '  ⚠ Codex (ChatGPT) introuvable : relance INSTALLER.bat'
-    : '  ⚠ Codex (ChatGPT) introuvable :  sudo npm install -g @openai/codex   puis :  codex login'));
   if (claudeDispo) console.log(`  Claude Code trouvé : ${claudeVersion}`);
-  else if (!IS_WIN) console.log('  ⚠ Claude Code introuvable :  sudo npm install -g @anthropic-ai/claude-code   puis :  claude');
+  else console.log(IS_WIN ? '  ⚠ Claude Code introuvable : relance INSTALLER.bat'
+    : '  ⚠ Claude Code introuvable :  sudo npm install -g @anthropic-ai/claude-code   puis :  claude');
   const cfg = lireConfig();
   if (claudeDispo && cfg.cerveau !== 'chatgpt' && cfg.modeVitesse !== 'complet') rapide.demarrer();
   if (codexDispo && cfg.cerveau !== 'claude' && cfg.chatgptChaud !== false) codexChaud.demarrer(); // ChatGPT prêt d'avance
+  rangerConversationInterrompue();
   demarrerTTS();
   demarrerSTT();
   console.log('');

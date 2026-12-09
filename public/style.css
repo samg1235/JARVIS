@@ -92,7 +92,11 @@ body {
 .bouton.primaire { background: linear-gradient(180deg, #4a6bff, #2c40d8); border-color: rgba(140,170,255,.5);
   box-shadow: 0 10px 34px rgba(44,77,255,.45), inset 0 1px 0 rgba(255,255,255,.25); }
 .bouton.danger { background: linear-gradient(180deg, rgba(255,90,110,.25), rgba(255,90,110,.12)); border-color: rgba(255,120,140,.45); }
-body.etat-muet .vague-zone { opacity: .35; }
+/* Micro coupé pendant la conversation : se voit de loin */
+.bouton.coupe { background: linear-gradient(180deg, rgba(255,176,64,.34), rgba(255,150,40,.16)); border-color: rgba(255,196,110,.6);
+  box-shadow: 0 10px 30px rgba(255,150,40,.25), inset 0 1px 0 rgba(255,255,255,.12); }
+body.etat-muet .vague-zone,
+body.etat-ecoute.micro-coupe .vague-zone { opacity: .35; }
 .indice { margin-top: 12px; font-size: 15px; color: rgba(226,232,255,.4); min-height: 20px; text-align: center; }
 .entendu { margin-top: 10px; min-height: 26px; font-size: 17px; color: rgba(160,220,255,.85); text-align: center;
   opacity: 0; transition: opacity .25s; max-width: 760px; }

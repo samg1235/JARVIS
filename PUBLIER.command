@@ -39,7 +39,7 @@ fi
 date '+%Y-%m-%d %H:%M:%S' > VERSION.txt
 git add -A
 # Garde-fou : jamais de réglages, de mémoire ni de conversations sur GitHub
-PRIVES='(^|/)(config\.json|MEMOIRE\.md)$|bob/(conversations|documents|ecran|\.bob)/|(^|/)\.venv/|(^|/)voix/'
+PRIVES='(^|/)(config\.json|MEMOIRE\.md)$|bob/(conversations|souvenirs|documents|ecran|\.bob)/|(^|/)\.venv/|(^|/)voix/'
 if git ls-files | grep -Eiq "$PRIVES"; then
   echo "  ⚠ Des fichiers privés allaient être publiés. Publication annulée :"
   git ls-files | grep -Ei "$PRIVES" | sed 's/^/     /'
@@ -56,7 +56,7 @@ fi
 # 4. Zip à jour (pour une nouvelle installation)
 python3 - <<'PY'
 import os, zipfile
-EXCLURE_DOSSIERS = {'.git','.venv','voix','__pycache__','node_modules','.bob','conversations','documents','ecran','_to_delete'}
+EXCLURE_DOSSIERS = {'.git','.venv','voix','__pycache__','node_modules','.bob','conversations','souvenirs','documents','ecran','_to_delete'}
 EXCLURE_FICHIERS = {'config.json','MEMOIRE.md','.DS_Store','start.bat','install-voix.bat','install-ecoute.bat','capture.js','dernier-test.txt'}
 with zipfile.ZipFile('JARVIS-Windows.zip', 'w', zipfile.ZIP_DEFLATED) as z:
     for dossier, sous, fichiers in os.walk('.'):
@@ -66,7 +66,7 @@ with zipfile.ZipFile('JARVIS-Windows.zip', 'w', zipfile.ZIP_DEFLATED) as z:
                 continue
             chemin = os.path.join(dossier, f)
             z.write(chemin, os.path.join('JARVIS', os.path.relpath(chemin, '.')))
-    for d in ('bob/ecran/', 'bob/documents/', 'bob/conversations/'):
+    for d in ('bob/ecran/', 'bob/documents/', 'bob/conversations/', 'bob/souvenirs/'):
         z.writestr('JARVIS/' + d, '')
 PY
 
