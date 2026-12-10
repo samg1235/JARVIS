@@ -48,7 +48,20 @@ function commandeOutil(nom) {
       }
     }
   }
+  const app = nom === 'codex' && codexDeLApplication();
+  if (app) return (commandesTrouvees[nom] = { cmd: app, avant: [], shell: false });
   return (commandesTrouvees[nom] = { cmd: nom, avant: [], shell: true });
+}
+// L'application Codex (Microsoft Store) a son propre codex.exe, déjà connecté au compte ChatGPT. Son dossier change
+// à chaque mise à jour de l'application : Windows le donne. (La copie dans AppData\Local\OpenAI\Codex\bin peut être
+// trop vieille pour la configuration écrite par l'application.)
+function codexDeLApplication() {
+  try {
+    const dossier = require('child_process').execFileSync('powershell', ['-NoProfile', '-Command', '(Get-AppxPackage -Name OpenAI.Codex).InstallLocation'],
+      { encoding: 'utf8', windowsHide: true, timeout: 15000 }).trim();
+    const exe = dossier && path.join(dossier, 'app', 'resources', 'codex.exe');
+    return exe && fs.existsSync(exe) ? exe : '';
+  } catch { return ''; }
 }
 function lancerOutil(nom, args, options = {}) {
   const c = commandeOutil(nom);
@@ -81,8 +94,8 @@ const DEFAULT_CONFIG = {
   reveilVocal: true,        // « Hey Jarvis » : détecté sur l'ordinateur (openWakeWord) ; false = seulement le bouton
   phraseFin: 'merci',
   langue: 'fr-CA',
-  cerveau: 'claude',        // Jarvis utilise seulement Claude (Haiku rapide + gros modèle Claude)
-  versionReglages: 2,       // voir migrerConfig()
+  cerveau: 'claude',        // qui répond : claude | chatgpt | auto-claude | auto-chatgpt (l'autre si plus de crédits)
+  versionReglages: 3,       // voir migrerConfig() et remettreChatgpt()
   modeVitesse: 'auto',      // auto | rapide | complet
   modeleClaudeRapide: 'haiku',
   modeleClaude: 'sonnet',   // gros modèle Claude : sonnet | opus | haiku
@@ -114,7 +127,6 @@ function lireConfig() {
   } catch {
     cfg = { ...DEFAULT_CONFIG };
   }
-  cfg.cerveau = 'claude'; // Claude seulement : ChatGPT n'est plus utilisé
   return cfg;
 }
 function ecrireConfig(cfg) {
@@ -126,9 +138,8 @@ if (!fs.existsSync(CONFIG_FILE)) ecrireConfig(DEFAULT_CONFIG);
   let brut;
   try { brut = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); } catch { return; }
   if ((Number(brut.versionReglages) || 0) >= 2) return;
-  // v2 : Claude seulement, et Whisper en continu (l'ancien installateur imposait la reconnaissance du navigateur ;
+  // v2 : Whisper en continu (l'ancien installateur imposait la reconnaissance du navigateur ;
   // « auto » reprend le navigateur tout seul si Whisper n'est pas installé)
-  brut.cerveau = 'claude';
   if (brut.reconnaissance === 'navigateur') brut.reconnaissance = 'auto';
   // Les anciens défauts étaient écrits tels quels dans config.json : le gros modèle (6-7 s par phrase sans carte
   // graphique) et la langue « auto » (2 fois plus lent). On passe aux nouveaux défauts, qui s'adaptent à l'ordi.
@@ -154,10 +165,26 @@ function verifier(commande) {
 let codexDispo = null, codexVersion = '';
 let claudeDispo = null, claudeVersion = '';
 async function verifierOutils() {
-  // Claude seulement : Codex (ChatGPT) n'est plus lancé ni cherché
-  const b = await verifier('claude');
-  codexDispo = false;
+  const [a, b] = await Promise.all([verifier('codex'), verifier('claude')]);
+  codexDispo = a.ok; codexVersion = a.version || '';
   claudeDispo = b.ok; claudeVersion = b.version || '';
+}
+// v3 : la v2 (8 décembre 2026) avait mis tous les ordis sur « Claude seulement ». Chez papa, l'installateur avait mis
+// ChatGPT (Codex) : là où Codex est installé, on revient à ChatGPT d'abord, comme avant. Une seule fois : un choix
+// fait ensuite dans les Réglages reste.
+function remettreChatgpt() {
+  let brut;
+  try { brut = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); } catch { return; }
+  if ((Number(brut.versionReglages) || 0) >= 3) return;
+  if (brut.cerveau === 'claude' && codexDispo) brut.cerveau = 'auto-chatgpt';
+  brut.versionReglages = 3;
+  ecrireConfig(brut);
+  journal('reglages.cerveau', { cerveau: brut.cerveau, codex: codexDispo, claude: claudeDispo });
+}
+// Qui répond, dans l'ordre d'essai (le 2e seulement si le 1er n'a plus de crédits ou n'est pas là)
+function ordreCerveaux(cfg) {
+  return { 'auto-chatgpt': ['chatgpt', 'claude'], 'auto-claude': ['claude', 'chatgpt'], chatgpt: ['chatgpt'], claude: ['claude'] }[cfg.cerveau]
+    || ['chatgpt', 'claude'];
 }
 
 // =====================================================================
@@ -1691,7 +1718,7 @@ async function grosCodex(texte, demande, surTexte, effortForce, surOutil = () =>
     if (petit && miniIndisponible) petit = false;
     const sortie = path.join('.bob', `reponse-${Date.now()}.txt`); // relatif au dossier de travail
     const args = argsCodex(PROFILS_CODEX[p], cfg, sortie, effort, petit);
-    const prompt = (petit ? consignePetit : '') + promptComplet(texte, cfg);
+    const prompt = (petit ? consignePetit : '') + promptComplet(texte, cfg, demande.infos);
     tampon = '';
     const r = await lancer('codex', args, prompt, demande, lire);
     if (r.absent) { codexDispo = false; return { ok: false, erreur: 'codex-absent' }; }
@@ -1843,8 +1870,9 @@ class CodexChaud {
     if (!this.fil && !(await this.nouveauFil(cfg))) return { ok: false, erreur: 'panne' };
     const fil = this.fil;
     // 1re question du fil : tout le contexte (mémoire, conversation). Ensuite : juste le nouveau.
-    let entree = fil.tours === 0 ? promptComplet(texte, cfg)
-      : [contexteMaintenant(cfg), etatMinuteurs(), `${cfg.nom || 'Il'} dit maintenant (transcrit par micro, peut contenir des erreurs) : ${texte}`].filter(Boolean).join('\n');
+    // Les infos du moment (ce qui joue, l'écran, une phrase dite juste après sa réponse) : comme pour Claude
+    let entree = fil.tours === 0 ? promptComplet(texte, cfg, demande.infos)
+      : [contexteMaintenant(cfg), etatMinuteurs(), demande.infos, `${cfg.nom || 'Il'} dit maintenant (transcrit par micro, peut contenir des erreurs) : ${texte}`].filter(Boolean).join('\n');
     if (petit) entree = 'Pour CETTE question, tu es le PETIT modèle de Jarvis (rapide, sans Internet). Si elle a besoin d\'Internet (nouvelles, météo, prix, horaires), ' +
       'du canvas, de fichiers, d\'un plan ou d\'un long travail, réponds SEULEMENT [GROS] et rien d\'autre. Sinon réponds toi-même.\n\n' + entree;
     const modele = petit ? cfg.modeleChatgptRapide : (cfg.modele || this.modeleDefaut);
@@ -2110,20 +2138,30 @@ function consigneGardien({ echanges, fichier, oublis, exclure }, cfg) {
 function garderMemoire({ echanges = [], fichier = '', oublis = [], exclure = '' } = {}) {
   if (!echanges.length && !oublis.length) return fileMemoire;
   return enFileMemoire(async () => {
-    if (!claudeDispo) { journal('memoire', { mise_a_jour: false, raison: 'claude absent' }); return; }
     const cfg = lireConfig();
+    // Le même cerveau que pour ses questions (chez papa : ChatGPT)
+    const cerveau = ordreCerveaux(cfg).find((c) => (c === 'claude' ? claudeDispo : codexDispo));
+    if (!cerveau) { journal('memoire', { mise_a_jour: false, raison: 'aucun cerveau' }); return; }
     const copie = sauverVersionMemoire();
     const retenusAvant = lignesRetenues(lireMemoire());
     const debut = Date.now();
-    const outils = 'Read,Edit,Write,Glob,Grep';
-    const r = await lancer('claude', ['-p', '--output-format', 'json', '--no-session-persistence',
-      '--strict-mcp-config', '--disable-slash-commands', '--no-chrome',
-      '--model', cfg.modeleClaude || 'sonnet', '--permission-mode', 'acceptEdits',
-      '--tools', outils, '--allowedTools', outils],
-    consigneGardien({ echanges, fichier, oublis, exclure }, cfg), { annulee: false, surAnnulation: () => {} }, null, 360000);
-    let resume = '', erreur = '';
-    for (const ligne of String(r.stdout || '').trim().split('\n').reverse()) {
-      try { const j = JSON.parse(ligne); if ('result' in j) { if (j.is_error) erreur = String(j.result || 'erreur'); else resume = String(j.result || '').trim(); break; } } catch {}
+    const consigne = consigneGardien({ echanges, fichier, oublis, exclure }, cfg);
+    const sansAnnulation = { annulee: false, surAnnulation: () => {} };
+    let r, resume = '', erreur = '';
+    if (cerveau === 'claude') {
+      const outils = 'Read,Edit,Write,Glob,Grep';
+      r = await lancer('claude', ['-p', '--output-format', 'json', '--no-session-persistence',
+        '--strict-mcp-config', '--disable-slash-commands', '--no-chrome',
+        '--model', cfg.modeleClaude || 'sonnet', '--permission-mode', 'acceptEdits',
+        '--tools', outils, '--allowedTools', outils], consigne, sansAnnulation, null, 360000);
+      for (const ligne of String(r.stdout || '').trim().split('\n').reverse()) {
+        try { const j = JSON.parse(ligne); if ('result' in j) { if (j.is_error) erreur = String(j.result || 'erreur'); else resume = String(j.result || '').trim(); break; } } catch {}
+      }
+    } else {
+      const sortie = path.join('.bob', `memoire-${Date.now()}.txt`); // relatif au dossier de travail
+      r = await lancer('codex', argsCodex(PROFILS_CODEX[profilCodex], cfg, sortie, 'low', false), consigne, sansAnnulation, null, 360000);
+      try { resume = fs.readFileSync(path.join(WS, sortie), 'utf8').trim(); fs.unlink(path.join(WS, sortie), () => {}); } catch {}
+      if (r.code !== 0) erreur = String(r.stderr || 'erreur de ChatGPT').trim().slice(-300);
     }
     // Garde-fous : la mémoire doit rester lisible, et « Retenu à sa demande » ne se perd jamais
     let texte = lireMemoire();
@@ -2305,10 +2343,7 @@ async function traiterDemande(texte, demande, emettre) {
   }
 
   // ---- 2. Gros modèle ----
-  const ordre = {
-    'auto-chatgpt': ['chatgpt', 'claude'], 'auto-claude': ['claude', 'chatgpt'],
-    chatgpt: ['chatgpt'], claude: ['claude'],
-  }[cfg.cerveau] || ['chatgpt', 'claude'];
+  const ordre = ordreCerveaux(cfg);
   const essais = ordre.length > 1 ? [...ordre.filter((c) => !limiteRecente(c)), ...ordre.filter(limiteRecente)] : ordre;
   // Sans cerveau rapide (ex. ChatGPT seulement), une petite question se fait avec peu de réflexion
   // Une recherche sur Internet mérite un peu plus de réflexion (sinon il abandonne trop vite)
@@ -2961,10 +2996,14 @@ serveur.listen(PORT, '127.0.0.1', async () => {
   console.log('');
   console.log('  Jarvis est prêt →  http://localhost:' + PORT);
   console.log('  Ouvre cette adresse dans Google Chrome (ou Edge sur Windows).');
-  if (claudeDispo) console.log(`  Claude Code trouvé : ${claudeVersion}`);
-  else console.log(IS_WIN ? '  ⚠ Claude Code introuvable : relance INSTALLER.bat'
-    : '  ⚠ Claude Code introuvable :  sudo npm install -g @anthropic-ai/claude-code   puis :  claude');
+  remettreChatgpt();
   const cfg = lireConfig();
+  if (codexDispo) console.log(`  ChatGPT (Codex) trouvé : ${codexVersion}`);
+  if (claudeDispo) console.log(`  Claude Code trouvé : ${claudeVersion}`);
+  if (!ordreCerveaux(cfg).some((c) => (c === 'claude' ? claudeDispo : codexDispo))) {
+    console.log(IS_WIN ? '  ⚠ Ni ChatGPT (Codex) ni Claude Code n\'est trouvé : relance INSTALLER.bat'
+      : '  ⚠ Ni ChatGPT ni Claude :  sudo npm install -g @openai/codex   puis :  codex login');
+  }
   if (claudeDispo && cfg.cerveau !== 'chatgpt' && cfg.modeVitesse !== 'complet') rapide.demarrer();
   if (codexDispo && cfg.cerveau !== 'claude' && cfg.chatgptChaud !== false) codexChaud.demarrer(); // ChatGPT prêt d'avance
   rangerConversationInterrompue();

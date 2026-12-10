@@ -87,6 +87,7 @@
 
   <!-- Minuteurs et rappels -->
   <div class="minuteurs" id="minuteurs"></div>
+  <div class="credits-alerte" id="creditsAlerte" hidden></div>
 
   <!-- Musique et vidéos (YouTube) -->
   <div class="lecteur" id="lecteur" hidden>
@@ -152,11 +153,21 @@
         </label>
       </div>
 
+      <div class="credits-reglages" id="creditsReglages"></div>
+
       <label>Pause avant qu'il réponde (secondes de silence)
         <input name="pauseSec" type="number" step="0.5" min="0.5" max="8">
       </label>
 
       <div class="deux">
+        <label id="choixCerveau">Qui répond ?
+          <select name="cerveau">
+            <option value="auto-claude">Claude (ChatGPT si plus de crédits)</option>
+            <option value="auto-chatgpt">ChatGPT (Claude si plus de crédits)</option>
+            <option value="claude">Claude seulement</option>
+            <option value="chatgpt">ChatGPT seulement</option>
+          </select>
+        </label>
         <label id="choixEcoute">Comment Jarvis t'entend
           <select name="reconnaissance">
             <option value="auto">Whisper, sur l'ordi</option>

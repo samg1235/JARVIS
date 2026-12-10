@@ -5,14 +5,15 @@
 ### Windows (l'ordi de papa)
 Double-clic sur `INSTALLER.bat`. Il installe tout, gratuitement :
 Node.js, Python, la voix québécoise, **Whisper** (comprend ta voix, sur l'ordi : 0,5 Go, ou 2,5 Go de plus
-avec une carte NVIDIA), Git et **Claude**.
-À la fin, Claude s'ouvre une fois pour se connecter : choisis « Claude account with subscription »,
-connecte-toi avec le compte Claude, puis tape `/exit`.
+avec une carte NVIDIA) et **ChatGPT** (Codex), le cerveau de Jarvis chez papa.
+À la fin, une page Internet s'ouvre une fois : connecte-toi avec le compte ChatGPT de papa.
+Jarvis utilise les limites de cet abonnement : aucune facture API.
 
 ### Mac
 1. **Node.js** : version LTS depuis https://nodejs.org.
-2. **Claude** (le cerveau de Jarvis) : `sudo npm install -g @anthropic-ai/claude-code` puis `claude` pour te
-   connecter avec le compte Claude (tape `/exit` après). Jarvis utilise les limites de cet abonnement : aucune facture API.
+2. **Le cerveau** : ChatGPT (`sudo npm install -g @openai/codex` puis `codex login`) ou Claude
+   (`sudo npm install -g @anthropic-ai/claude-code` puis `claude`, tape `/exit` après), avec le compte de l'abonnement :
+   aucune facture API. Avec les deux, ⚙️ « Qui répond ? » choisit, et Jarvis passe à l'autre quand l'un n'a plus de crédits.
 3. **Voix** : double-clic sur `install-voix.command` (voix québécoises de Microsoft + Piper hors ligne).
 4. **Whisper** : double-clic sur `install-ecoute.command` (comprend beaucoup mieux le français québécois).
 
@@ -57,7 +58,8 @@ connecte-toi avec le compte Claude, puis tape `/exit`.
 ## À savoir (prototype)
 
 - Avec Whisper, la voix est transcrite sur l'ordi, **en continu** : le texte s'affiche pendant que tu parles,
-  et Claude commence à répondre dès que ta phrase a l'air finie. Jarvis s'ajuste tout seul à la vitesse de l'ordi
+  et le cerveau commence à répondre dès que ta phrase a l'air finie. Jarvis s'ajuste tout seul à la vitesse de l'ordi
   (carte graphique NVIDIA si elle marche, sinon le processeur).
 - Sans Whisper, Jarvis utilise la reconnaissance du navigateur (Internet, moins précise en québécois).
-- Jarvis utilise seulement Claude : Haiku pour les réponses rapides, Sonnet pour le reste (réglable).
+- Chez papa, ChatGPT répond (un petit modèle pour les questions simples, le gros pour le reste). Avec Claude :
+  Haiku pour les réponses rapides, Sonnet pour le reste (réglable).

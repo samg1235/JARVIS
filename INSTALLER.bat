@@ -76,38 +76,26 @@ echo   Carte NVIDIA trouvee : Whisper va s'en servir. Telechargement d'environ 2
 ".venv\Scripts\python.exe" -c "from faster_whisper import WhisperModel; WhisperModel('large-v3-turbo', device='cpu', compute_type='int8')"
 :voix_fin
 
-rem --- 5. Claude, le cerveau de Jarvis
-echo [5/7] Claude
-rem Claude a besoin de Git pour Windows
-where git >nul 2>nul
-if not errorlevel 1 goto git_ok
-if exist "%ProgramFiles%\Git\bin\bash.exe" goto git_ok
-echo   Installation de Git...
-winget install -e --id Git.Git --accept-package-agreements --accept-source-agreements --silent
-:git_ok
-where claude >nul 2>nul
-if errorlevel 1 call npm install -g @anthropic-ai/claude-code --silent
+rem --- 5. ChatGPT (Codex), le cerveau de Jarvis chez papa
+echo [5/7] ChatGPT (Codex)
+where codex >nul 2>nul
+if errorlevel 1 call npm install -g @openai/codex --silent
+call codex login status >nul 2>nul
+if not errorlevel 1 goto login_ok
+echo.
+echo   Une page Internet va s'ouvrir : connecte-toi avec le compte ChatGPT de papa.
+echo.
+call codex login
+:login_ok
 
 rem --- Reglages de depart
 if not exist config.json (
-  > config.json echo {"nom": "", "cerveau": "claude", "reconnaissance": "auto", "versionReglages": 2}
+  > config.json echo {"nom": "", "cerveau": "auto-chatgpt", "reconnaissance": "auto", "versionReglages": 3}
 )
 
-rem --- 6. Test : Claude repond-il ?
-echo [6/7] Test de Claude (30 a 60 secondes)
-node outils\test-claude.js
-if not errorlevel 2 goto claude_ok
-echo.
-echo   Claude n'est pas encore connecte. Il va s'ouvrir dans cette fenetre :
-echo     1. Choisis les couleurs avec Entree.
-echo     2. Choisis "Claude account with subscription".
-echo     3. Connecte-toi dans la page Internet avec le compte Claude de papa.
-echo     4. Quand c'est fini, tape  /exit  puis Entree.
-echo.
-pause
-call claude
-node outils\test-claude.js
-:claude_ok
+rem --- 6. Test : ChatGPT repond-il ?
+echo [6/7] Test de ChatGPT (30 a 60 secondes)
+node outils\test-codex.js
 
 rem --- 7. Raccourci
 echo [7/7] Icones JARVIS (Bureau, menu Demarrer, demarrage de l'ordi)

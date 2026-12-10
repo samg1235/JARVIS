@@ -205,7 +205,7 @@ const TESTS = [
 
   // Style et jasette
   { cat: 'Style', etapes: ['Ça va ?'], verif: ([r]) => nbPhrases(r.reponse) <= 2 && r.reponse.length < 120 ? '' : 'trop long pour « Ça va ? »' },
-  { cat: 'Style', etapes: ['Quelle mèche pour un avant-trou de vis numéro 8 dans du pin ?'], verif: ([r]) => /\/64|\/32|sur 64|sur 32|mm|millim/i.test(r.reponse) ? '' : 'pas de grosseur de mèche' },
+  { cat: 'Style', etapes: ['Quelle mèche pour un avant-trou de vis numéro 8 dans du pin ?'], verif: ([r]) => /\/64|\/32|sur 64|sur 32|soixante-quatri|trente-deuxi|mm|millim/i.test(r.reponse) ? '' : 'pas de grosseur de mèche' },
   { cat: 'Style', etapes: ['Explique-moi en deux phrases comment purger des freins.'], verif: ([r]) => nbPhrases(r.reponse) <= 4 ? '' : 'trop long' },
 
   // Transcription imparfaite (le micro se trompe)

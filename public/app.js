@@ -1023,6 +1023,7 @@ const MESSAGES_ERREUR = {
   limite: 'Plus de crédits pour l\'instant. Ça va revenir tantôt.',
   connexion: 'Je suis pas connecté. Il faut refaire la connexion sur l\'ordinateur.',
   'claude-absent': 'Claude est pas installé sur cet ordinateur.',
+  'codex-absent': 'ChatGPT est pas installé sur cet ordinateur.',
   reseau: 'J\'ai pas d\'Internet en ce moment.',
 };
 
@@ -1099,9 +1100,10 @@ async function poserQuestion(texte, { anticipee = false } = {}) {
       if (ev.affichage) majEcran(ev.affichage);
       const r = $('activite').querySelector('.requete');
       if (r && r.textContent.startsWith('✏️')) r.remove(); // le canvas est prêt
+      if (ev.cerveau === 'chatgpt') setTimeout(verifierCredits, 1500);
       if (ev.cerveau) {
         $('cerveau').textContent = ev.cerveau === 'local' ? `Jarvis · instantané · ${ev.duree} s`
-          : `Claude · ${ev.mode === 'rapide' ? 'rapide' : 'complet'} · ${ev.duree} s`;
+          : `${ev.cerveau === 'claude' ? 'Claude' : 'ChatGPT'} · ${ev.mode === 'rapide' ? 'rapide' : 'complet'} · ${ev.duree} s`;
       }
       if (!ev.ok) {
         const msg = MESSAGES_ERREUR[ev.erreur] || 'Oups, j\'ai eu un problème. Peux-tu répéter ?';
@@ -2134,17 +2136,20 @@ function remplirVoix() {
 $('btnReglages').onclick = () => {
   const f = $('formReglages');
   remplirVoix();
-  for (const k of ['nom', 'ville', 'pauseSec', 'phraseReveil', 'phraseFin', 'voixBob', 'modeleClaude', 'modeVitesse', 'reconnaissance', 'sttModele', 'silenceFinMs', 'vocabulaire', 'langueEcoute', 'vitesseVoix', 'fermetureAutoSec']) {
+  for (const k of ['nom', 'ville', 'pauseSec', 'phraseReveil', 'phraseFin', 'voixBob', 'cerveau', 'modeleClaude', 'modeVitesse', 'reconnaissance', 'sttModele', 'silenceFinMs', 'vocabulaire', 'langueEcoute', 'vitesseVoix', 'fermetureAutoSec']) {
     f.elements[k].value = cfg[k];
   }
   f.elements.voix.value = cfg.voix || '';
   f.elements.reveilVocal.checked = !!cfg.reveilVocal;
   f.elements.dossiers.value = (cfg.dossiers || []).join('\n');
-  // N'afficher que ce qui existe sur cet ordi (ex. pas de Claude ni de Whisper chez papa)
+  $('creditsReglages').textContent = '';
+  verifierCredits().then(() => { if (derniersCredits) $('creditsReglages').textContent = texteCredits(); });
+  // N'afficher que ce qui existe sur cet ordi (ex. pas de Claude chez papa)
   fetch('/api/etat').then((x) => x.json()).then((e) => {
     const form = $('formReglages');
     form.classList.toggle('sans-claude', !e.claude);
     form.classList.toggle('sans-whisper', !e.whisper);
+    $('choixCerveau').hidden = !e.claude || !e.codex; // un choix seulement s'il a les deux
     $('choixEcoute').hidden = !e.whisper;
   }).catch(() => {});
   $('voile').hidden = false;
@@ -2180,6 +2185,7 @@ $('formReglages').onsubmit = async (e) => {
     phraseFin: f.elements.phraseFin.value.trim(),
     voix: f.elements.voix.value,
     voixBob: f.elements.voixBob.value,
+    cerveau: f.elements.cerveau.value,
     modeleClaude: f.elements.modeleClaude.value,
     modeVitesse: f.elements.modeVitesse.value,
     reconnaissance: f.elements.reconnaissance.value,
@@ -2349,7 +2355,7 @@ function boucle(tms) {
         }
       }, 2000);
     }
-    if (!e.claude) avertir('Claude Code n\'est pas installé ou pas connecté : relance INSTALLER.bat dans le dossier JARVIS.');
+    if (!e.codex && !e.claude) avertir('Ni ChatGPT (Codex) ni Claude n\'est installé : relance INSTALLER.bat dans le dossier JARVIS.');
   } catch {}
   if (!Reco && !whisperDispo) avertir('Ouvre Jarvis dans Google Chrome (ou Edge) pour la reconnaissance vocale.');
   // Whisper peut prendre un moment à se charger (et à se télécharger la 1re fois)
@@ -2409,6 +2415,35 @@ $('ligneBob').addEventListener('scroll', majDebordeReponse, { passive: true });
 addEventListener('resize', majDebordeReponse);
 // Question longue : coupée à 2 lignes, un clic l'affiche au complet.
 $('ligneLui').addEventListener('click', () => $('ligneLui').classList.toggle('ouverte'));
+
+// ---------------------------------------------------------------
+// Crédits ChatGPT : pastille quand il en reste peu (et détail dans les Réglages). Rien quand ChatGPT ne sert pas.
+// ---------------------------------------------------------------
+let derniersCredits = null;
+async function verifierCredits() {
+  try {
+    const r = await (await fetch('/api/credits')).json();
+    if (!r.ok || !r.limites) return;
+    derniersCredits = r.limites;
+    const p = r.limites.primary || {};
+    const s = r.limites.secondary || {};
+    const pire = Math.max(Number(p.usedPercent) || 0, Number(s.usedPercent) || 0);
+    const el = $('creditsAlerte');
+    if (pire >= 75) {
+      const reset = (pire === (Number(p.usedPercent) || 0) ? p : s).resetsAt;
+      const quand = reset ? new Date(reset * 1000).toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' }) : '';
+      el.textContent = pire >= 100 ? `Plus de crédits ChatGPT${quand ? ' jusqu\'à ' + quand : ''}` : `Crédits ChatGPT : ${Math.round(pire)} % utilisés`;
+      el.hidden = false;
+    } else el.hidden = true;
+  } catch {}
+}
+function texteCredits() {
+  const morceau = (b, nom) => b && b.usedPercent != null ? `${nom} : ${Math.round(b.usedPercent)} % utilisés` +
+    (b.resetsAt ? ` (repart à ${new Date(b.resetsAt * 1000).toLocaleString('fr-CA', { weekday: 'short', hour: '2-digit', minute: '2-digit' })})` : '') : '';
+  return 'Crédits ChatGPT · ' + ([morceau(derniersCredits.primary, '5 heures'), morceau(derniersCredits.secondary, 'semaine')].filter(Boolean).join(' · ') || 'inconnus');
+}
+setTimeout(verifierCredits, 8000);
+setInterval(verifierCredits, 5 * 60 * 1000);
 
 // ---------------------------------------------------------------
 // Nouvelle version de Jarvis pendant qu'il roule : quand il est tranquille depuis 10 minutes (en veille, rien qui joue,
