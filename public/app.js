@@ -2028,7 +2028,14 @@ setInterval(majProchain, 60000);
 // ---------------------------------------------------------------
 // Boutons
 // ---------------------------------------------------------------
-async function activer() {
+// Un double-clic sur « Activer Jarvis » lançait tout deux fois : deux écoutes du micro, et chaque phrase
+// partait en double (la 2e annulait la 1re et redemandait avec la phrase répétée)
+let activation = null;
+function activer() {
+  activation = activation || activerJarvis().finally(() => { activation = null; });
+  return activation;
+}
+async function activerJarvis() {
   if (!Reco && !whisperDispo) {
     avertir('Ce navigateur ne fait pas la reconnaissance vocale. Ouvre Jarvis dans Google Chrome (ou Edge).');
     return;
