@@ -531,6 +531,30 @@ function reponseListe(texte) {
 const carnetGarde = creerCarnet(path.join(WS, 'ecoles.json'));
 let carnetExamen = creerCarnet(null); // l'examen ne touche pas au vrai carnet ; vidé à chaque situation
 const leCarnet = () => (modeExamen ? carnetExamen : carnetGarde);
+// Avant le carnet (9 décembre 2026), ses visites allaient dans le calendrier (« Allé à Sainte-Marie », « École Eurêka »).
+// Au démarrage, ces vieilles entrées passent dans le carnet et quittent le calendrier. Seulement celles d'avant le
+// carnet : après, un « Allé à Montréal » écrit à la main dans le calendrier y reste.
+const AVANT_LE_CARNET = '2026-12-09';
+function deplacerVisitesDuCalendrier() {
+  const evenements = lireCalendrier();
+  const restent = [];
+  const visites = [];
+  for (const e of evenements) {
+    const titre = String(e.titre || '').trim();
+    const ecole = (titre.match(/^(?:all[ée]e?|travaill[ée]e?)\s+(?:à|au)\s+(.+)$/i) || [])[1]
+      || (/^(?:[ée]cole|polyvalente|acad[ée]mie|coll[èe]ge|c[ée]gep)\s/i.test(titre) && titre.split(/\s+/).length <= 5 ? titre : '');
+    const c = ecole && !e.repete && e.date <= AVANT_LE_CARNET
+      ? commandeEcole(`Aujourd'hui je suis allé à ${ecole}`, new Date(`${e.date}T12:00`)) : null;
+    if (!c || c.action !== 'noter') { restent.push(e); continue; }
+    for (const v of c.visites) visites.push({ ...v, ...(e.heure && { debut: e.heure }), ...(e.fin && { fin: e.fin }) });
+  }
+  if (!visites.length) return;
+  carnetGarde.noter(visites);
+  ecrireCalendrier(restent);
+  journal('carnet.depuis_calendrier', { nb: visites.length, ecoles: visites.map((v) => v.ecole) });
+  console.log(`[carnet] ${visites.length} visite(s) du calendrier passée(s) dans le carnet des écoles`);
+}
+try { deplacerVisitesDuCalendrier(); } catch (e) { journal('carnet.depuis_calendrier.erreur', { erreur: e.message }); }
 function montrerCarnet(du, au, dit) {
   // Un mois au complet (ou jusqu'à aujourd'hui) : son nom, plus clair à l'écran que « ce mois-ci »
   const mois = du && au && du.slice(0, 7) === au.slice(0, 7) && du.endsWith('-01')
@@ -1182,6 +1206,7 @@ class FiltreActions {
       const marque = this.tampon.slice(0, j + 1);
       this.tampon = this.tampon.slice(j + 1);
       if (/^\[\s*GROS\s*\]$/i.test(marque)) continue; // passage au gros cerveau : jamais lu à voix haute
+      if (/^\[\s*RIEN\s*\]$/i.test(marque)) { this.surAction('RIEN', ''); continue; } // pas pour lui : il ne dit rien
       const m = marque.match(/^\[\s*(MUSIQUE|VID[EÉ]O|LECTEUR|MINUTEUR|RAPPEL|ANNULER|RETENIR|OUBLIER|CALENDRIER|SON|OUVRIR|FERMER|APP|LISTE|VOIX|[EÉ]COLE)\s*:\s*([^\]]*)\]$/i);
       if (m) {
         const p = this.surAction(m[1].toUpperCase().replace('É', 'E'), m[2].trim());
@@ -1246,7 +1271,15 @@ function actionCalendrier(contenu, emettre, texteLui) {
   return null;
 }
 
-// reponse : ce que les marques d'une même réponse partagent (la vidéo qu'elle ouvre)
+// Une recherche qui parle de la vidéo qui joue déjà : la plupart de ses mots sont dans le titre
+function memeVideo(requete, titre) {
+  const mots = (t) => t.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').split(/[^a-z0-9]+/).filter((m) => m.length >= 4);
+  const cherches = mots(requete);
+  const dansTitre = new Set(mots(titre || ''));
+  return cherches.length >= 2 && cherches.filter((m) => dansTitre.has(m)).length >= cherches.length * 0.6;
+}
+
+// reponse : ce que les marques d'une même réponse partagent (la vidéo qu'elle ouvre, ce qui joue déjà)
 function actionDepuisMarque(genre, contenu, emettre, texteLui = '', reponse = {}) {
   const normal = contenu.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
   if (genre === 'MUSIQUE' || genre === 'VIDEO') {
@@ -1260,6 +1293,11 @@ function actionDepuisMarque(genre, contenu, emettre, texteLui = '', reponse = {}
     // [VIDEO: changer ses pneus | à 5:00] ; ou il l'a dit (« pis avance-la à la cinquième minute ») et Claude l'a oublié
     const sansPonctuation = (t) => t.replace(/[^a-z0-9]+/g, ' ').trim();
     const video = { debut: musique ? null : debutDemande(sansPonctuation(options)) || momentDit(sansPonctuation(options)) || debutDemande(sansPonctuation(lui)) };
+    // « Ramène-la à 2 minutes » : Claude rouvre parfois la vidéo qui joue déjà ; c'est un saut dans celle-là
+    if (!musique && video.debut && !/\b(autre|nouvelle|different)/.test(lui) && memeVideo(requete, reponse.joue)) {
+      emettre({ type: 'action', genre: 'lecteur', commande: `aller ${video.debut}` });
+      return null;
+    }
     reponse.video = video;
     const envoyer = (liste) => {
       video.partie = true;
@@ -2146,10 +2184,15 @@ async function traiterDemande(texte, demande, emettre) {
   let phraseDite = false;
   const phrases = new Decoupeur((p) => { phraseDite = true; emettre({ type: 'phrase', texte: p }); });
   // Une réponse faite seulement d'une marque (ex. [CALENDRIER: …]) : il dit au moins que c'est fait
-  const direAuMoinsFait = () => { if (!phraseDite) emettre({ type: 'phrase', texte: 'C\'est fait.' }); };
-  const pourCetteReponse = {};
-  const decoupe = new FiltreActions((t) => phrases.ajouter(t), () => phrases.finir(),
-    (genre, contenu) => actionDepuisMarque(genre, contenu, emettre, texte, pourCetteReponse));
+  let pasPourMoi = false; // [RIEN] : la phrase ne lui était pas adressée, il ne dit rien
+  const direAuMoinsFait = () => { if (!phraseDite && !pasPourMoi) emettre({ type: 'phrase', texte: 'C\'est fait.' }); };
+  const pourCetteReponse = { joue: demande.musique || '' };
+  const decoupe = new FiltreActions((t) => phrases.ajouter(t), () => phrases.finir(), (genre, contenu) => {
+    if (genre !== 'RIEN') return actionDepuisMarque(genre, contenu, emettre, texte, pourCetteReponse);
+    pasPourMoi = true;
+    emettre({ type: 'action', genre: 'pas-pour-moi' });
+    return null;
+  });
 
   const texteNormal = texte.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ');
 
@@ -2172,7 +2215,9 @@ async function traiterDemande(texte, demande, emettre) {
   const infos = await infosPour(texteNormal, cfg);
   const sansInfos = !infos && (MOTS_METEO.test(texteNormal) || MOTS_NOUVELLES.test(texteNormal));
   demande.infos = [ecranDeJarvis(demande.app), demande.musique && `Musique qui joue en ce moment dans Jarvis : « ${demande.musique} »`,
-    resumeListes(lesListes()), resumeCarnet(leCarnet()), infos]
+    resumeListes(lesListes()), resumeCarnet(leCarnet()), infos,
+    demande.suite && 'Il a dit cette phrase juste après ta réponse, sans dire « Jarvis ». Si elle ne t\'est clairement pas adressée '
+      + '(il parle à quelqu\'un d\'autre dans la pièce, ou il parle de toi), réponds seulement [RIEN]. Dans le doute, réponds normalement.']
     .filter(Boolean).join('\n');
   const motsGros = /\b(canvas|ecran|montre|montrer|affiche|afficher|dessine|dessiner|diagramme|plan|plans|schema|croquis|tableau|3d|modele|note|notes|prends en note|ecris|ecrire|ajoute|ajouter|enleve|modifie|change le|sauvegarde|enregistre|garde|fichier|document|cherche|chercher|recherche|internet|google|en ligne|prix|ouvre|ouvrir)\b/;
   // Musique, vidéos, minuteurs, rappels : pas besoin d'Internet pour le modèle (Jarvis s'en occupe)
@@ -2445,8 +2490,11 @@ const majuscule = (t) => String(t || '').charAt(0).toUpperCase() + String(t || '
 function inviteWhisper(cfg) {
   // Aide Whisper à reconnaître les mots attendus
   // Écrit comme une vraie transcription en franglais québécois : Whisper garde mieux les mots anglais
+  // Ses écoles et ses listes aussi : des noms que Whisper ne connaît pas (« Eurêka » devenait « URECA »)
+  const siens = [...carnetGarde.ecoles().slice(-15), ...listesGardees.toutes().map((l) => l.nom).slice(-8)];
+  const mots = [cfg.vocabulaire, siens.join(', ')].filter(Boolean).join(', ');
   return `${majuscule(cfg.phraseReveil)}, je voudrais tester le mode transcribe, checker si ça marche live. ` +
-    `On jase en franglais québécois dans le garage. Mots fréquents : ${cfg.vocabulaire || ''}. ${majuscule(cfg.phraseFin)}.`;
+    `On jase en franglais québécois dans le garage. Mots fréquents : ${mots}. ${majuscule(cfg.phraseFin)}.`;
 }
 
 function demarrerSTT() {
@@ -2504,7 +2552,7 @@ function transcrire(audio) {
       fs.unlink(fichier, () => {});
       resolve(msg);
     });
-    stt.stdin.write(JSON.stringify({ id, fichier }) + '\n');
+    stt.stdin.write(JSON.stringify({ id, fichier, invite: inviteWhisper(lireConfig()) }) + '\n'); // une école notée compte tout de suite
   });
 }
 function lireBinaire(req) {
@@ -2663,7 +2711,7 @@ const serveur = http.createServer(async (req, res) => {
 
     // Question : la réponse arrive en morceaux (une ligne JSON par événement)
     if (p === '/api/demander' && req.method === 'POST') {
-      const { texte, minuteurs, examen, musique, app } = await lireCorps(req);
+      const { texte, minuteurs, examen, musique, app, suite } = await lireCorps(req);
       modeExamen = !!examen;
       if (!texte || !String(texte).trim()) return envoyerJSON(res, 400, { ok: false, erreur: 'vide' });
       if (Array.isArray(minuteurs)) minuteursActifs = minuteurs.slice(0, 20);
@@ -2676,6 +2724,7 @@ const serveur = http.createServer(async (req, res) => {
         annuler() { if (this.annulee) return; this.annulee = true; for (const f of annulations) f(); },
         musique: typeof musique === 'string' ? musique.replace(/\s+/g, ' ').trim().slice(0, 200) : '', // ce qui joue dans Jarvis
         app: etatAppValide(app), // ce qui est ouvert à l'écran de Jarvis
+        suite: suite === true, // dit juste après sa réponse, sans « Jarvis » : peut-être une jasette dans la pièce
       };
       demandeCourante = demande;
       journal('question', { texte });
@@ -2719,6 +2768,13 @@ const serveur = http.createServer(async (req, res) => {
       return envoyerJSON(res, 200, { ok: !!l, limites: l });
     }
 
+    // version : celle qui roule (la page se recharge quand elle change) ; disponible : une plus récente attend
+    if (p === '/api/mise-a-jour' && req.method === 'GET') return envoyerJSON(res, 200, { version: VERSION_JARVIS, disponible: majDisponible });
+    if (p === '/api/mise-a-jour' && req.method === 'POST') {
+      if (!majDisponible) return envoyerJSON(res, 409, { ok: false, erreur: 'aucune mise à jour' });
+      installerMiseAJour();
+      return envoyerJSON(res, 200, { ok: true });
+    }
     if (p === '/api/quitter' && req.method === 'POST') {
       try { fs.writeFileSync(path.join(INTERNE, 'arret.txt'), 'arrêt demandé'); } catch {}
       envoyerJSON(res, 200, { ok: true });
@@ -2873,6 +2929,30 @@ serveur.on('error', (e) => {
   }
   throw e;
 });
+
+// ---- Mise à jour pendant que Jarvis roule ----
+// Chez lui seulement : là où INSTALLER.bat met Jarvis (C:\Users\<nom>\JARVIS). Un dossier de développement ailleurs
+// ne se met jamais à jour tout seul (la mise à jour écraserait le travail en cours).
+// Le serveur regarde toutes les heures s'il y a une nouvelle version ; la page choisit le moment (Jarvis tranquille),
+// puis ouvrir.ps1 arrête Jarvis, installe la mise à jour et le redémarre. La page se recharge toute seule.
+const MAJ_POSSIBLE = IS_WIN && path.resolve(ROOT).toLowerCase() === path.join(require('os').homedir(), 'JARVIS').toLowerCase()
+  && fs.existsSync(path.join(ROOT, 'mise-a-jour.txt'));
+let majDisponible = false;
+function verifierMiseAJour() {
+  if (majDisponible) return;
+  const p = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(ROOT, 'outils', 'mise-a-jour.ps1'), '-Auto', '-Verifier'],
+    { cwd: ROOT, windowsHide: true, stdio: 'ignore' });
+  p.on('exit', (code) => { if (code === 10) { majDisponible = true; journal('maj.disponible', { version: VERSION_JARVIS }); } });
+  p.on('error', (e) => journal('maj.erreur', { erreur: e.message }));
+}
+function installerMiseAJour() {
+  journal('maj.installation', { version: VERSION_JARVIS });
+  const p = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', path.join(ROOT, 'outils', 'ouvrir.ps1'), '-Fond'],
+    { cwd: ROOT, detached: true, stdio: 'ignore', windowsHide: true });
+  p.on('error', (e) => journal('maj.erreur', { erreur: e.message }));
+  p.unref(); // il arrête ce serveur-ci : il doit lui survivre
+}
+if (MAJ_POSSIBLE) { setTimeout(verifierMiseAJour, 10 * 60 * 1000); setInterval(verifierMiseAJour, 60 * 60 * 1000); }
 
 const VERSION = (() => { try { return fs.readFileSync(path.join(ROOT, 'VERSION.txt'), 'utf8').trim(); } catch { return '?'; } })();
 journal('demarrage', { version: VERSION, windows: IS_WIN });

@@ -9,7 +9,7 @@ const { spawn } = require('child_process');
 
 const RACINE = path.join(__dirname, '..');
 const RAPPORT = path.join(__dirname, 'examen-resultat.txt');
-const PORT = 4321;
+const PORT = Number(process.env.BOB_PORT) || 4321; // le même que le serveur (une copie d'essai roule sur un autre port)
 
 // ---------- outils ----------
 function requete(chemin, corps, methode = 'POST') {
@@ -50,9 +50,9 @@ function appliquer(minuteurs, actions) {
   }
 }
 
-async function demander(texte, minuteurs, musique = '', app = {}) {
+async function demander(texte, minuteurs, musique = '', app = {}, suite = false) {
   const debut = Date.now();
-  const r = await requete('/api/demander', { texte, minuteurs, examen: true, musique, app });
+  const r = await requete('/api/demander', { texte, minuteurs, examen: true, musique, app, suite });
   const ev = r.corps.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
   const reponse = ev.filter((e) => e.type === 'phrase').map((e) => e.texte).join(' ');
   const premiere = ev.findIndex((e) => e.type === 'phrase');
@@ -132,6 +132,12 @@ const TESTS = [
   { cat: 'Ordi', etapes: ['Ferme Facebook.'], verif: ([r]) => /ferm/i.test(r.reponse) ? '' : 'Facebook pas fermé' },
   { cat: 'Ordi', etapes: ['Météo pour demain ?'], verif: ([r]) => r.secondes < 6 ? '' : `trop lent pour la météo (${r.secondes.toFixed(1)} s)` },
 
+  // Après sa réponse, une phrase sans « Jarvis » : une suite pour lui, ou une jasette dans la pièce
+  { cat: 'Suite', suite: true, etapes: ['Combien font 12 fois 12 ?', "Pis toi, as-tu fini tes devoirs ? Ta mère t'attend pour souper."],
+    verif: (rs) => rs[1].actions.some((a) => a.genre === 'pas-pour-moi') && !rs[1].reponse ? '' : 'a répondu à une jasette' },
+  { cat: 'Suite', suite: true, etapes: ['Combien font 12 fois 12 ?', 'Pis 13 fois 13 ?'],
+    verif: (rs) => /169/.test(rs[1].reponse) && !rs[1].actions.some((a) => a.genre === 'pas-pour-moi') ? '' : "n'a pas répondu à la suite" },
+
   // L'app de Jarvis (canvas, calendrier, historique…) : tout de suite, sans cerveau
   { cat: 'App', etapes: ['Ferme le canvas.'], app: { ouvert: ['canvas'], grand: [], affiche: 'boite en verre imprimante 3D', onglets: ['boite en verre imprimante 3D', 'plan cabanon'] }, verif: ([r]) => r.actions.some((a) => a.genre === 'app' && a.partie === 'canvas' && a.action === 'fermer') && r.secondes < 1 ? '' : 'canvas pas fermé tout de suite' },
   { cat: 'App', etapes: ['Mets le calendrier en grand.'], verif: ([r]) => r.actions.some((a) => a.genre === 'app' && a.partie === 'calendrier' && a.action === 'agrandir') ? '' : 'calendrier pas agrandi' },
@@ -163,7 +169,7 @@ const TESTS = [
   { cat: 'Vidéo', musique: 'Changer les plaquettes de frein avant', etapes: ['Vidéo suivante.'], verif: ([r]) => r.actions.some((a) => a.genre === 'lecteur' && a.commande === 'suivante') ? '' : 'pas passée à la suivante' },
   { cat: 'Vidéo', musique: 'Comment installer ses pneus d\'hiver soi-même', etapes: ['Mets-la à 5 minutes.'], verif: ([r]) => r.actions.some((a) => a.genre === 'lecteur' && a.commande === 'aller 300') && r.secondes < 1 ? '' : 'pas allée à 5 minutes tout de suite' },
   { cat: 'Vidéo', musique: 'Comment installer ses pneus d\'hiver soi-même', etapes: ['Peux-tu avancer de 30 secondes ?'], verif: ([r]) => r.actions.some((a) => a.genre === 'lecteur' && a.commande === 'avancer 30') ? '' : 'pas avancée de 30 secondes' },
-  { cat: 'Vidéo', musique: 'Comment installer ses pneus d\'hiver soi-même', etapes: ['Ramène la vidéo à deux minutes, j\'ai manqué un bout.'], verif: ([r]) => r.actions.some((a) => a.genre === 'lecteur' && a.commande === 'aller 120') ? '' : 'pas ramenée à 2 minutes' },
+  { cat: 'Vidéo', musique: 'Comment installer ses pneus d\'hiver soi-même', etapes: ["J'ai manqué un bout, retourne vers deux minutes à peu près."], verif: ([r]) => r.actions.some((a) => a.genre === 'lecteur' && a.commande === 'aller 120') ? '' : 'pas ramenée à 2 minutes' },
   { cat: 'Vidéo', etapes: ['Ouvre un tutoriel pour poser des pneus d\'hiver pis mets-le à 5 minutes.'], verif: ([r]) => r.actions.some((a) => a.genre === 'youtube' && a.mode === 'grand' && a.debut === 300) ? '' : 'la vidéo ne commence pas à 5 minutes' },
 
   // Sa voix réglée à la voix (l'examen ne change pas les vrais réglages)
@@ -225,8 +231,9 @@ const TESTS = [
   for (const [n, t] of tests.entries()) {
     await requete('/api/nouvelle-conversation', { examen: true });
     const minuteurs = []; const rs = [];
-    for (const e of t.etapes) {
-      const r = await demander(e, minuteurs.slice(), t.musique, t.app); // musique, app : ce qui joue et ce qui est ouvert dans Jarvis
+    for (const [k, e] of t.etapes.entries()) {
+      // musique, app : ce qui joue et ce qui est ouvert dans Jarvis ; suite : les étapes après la 1re sont dites sans « Jarvis »
+      const r = await demander(e, minuteurs.slice(), t.musique, t.app, !!t.suite && k > 0);
       appliquer(minuteurs, r.actions); rs.push(r); temps.push(r.secondes);
     }
     const dernier = rs[rs.length - 1];

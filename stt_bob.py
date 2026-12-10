@@ -195,6 +195,7 @@ for ligne in sys.stdin:
     req = {}
     try:
         req = json.loads(ligne)
+        INVITE = req.get("invite") or INVITE  # le serveur l'envoie à jour (une nouvelle école, une nouvelle liste)
         audio = lire_wav(req["fichier"])
         t0 = time.time()
         r = transcrire(audio)

@@ -86,7 +86,7 @@
     return null;
   }
   const VERBE_ALLER = '(?:mets|met|mettre|avance|avancer|recule|reculer|va|vas|aller|saute|passe|amene|emmene|part|pars|partir|commence'
-    + '|recommence|reprends|reprend|repars|retourne|reviens|remets|remet|place)';
+    + '|recommence|reprends|reprend|repars|retourne|reviens|remets|remet|remettre|ramene|ramener|place)';
   const RE_ALLER = new RegExp(`^(?:(?:la|le|l) )?${VERBE_ALLER}(?: (?:la video|la|le|l|ca|moi|nous))? (?:a|jusqu a|vers|rendu a|a partir de) (.+)$`);
   function commandeDeVideo(t) {
     let m;
@@ -109,7 +109,8 @@
 
   function commandeDeLecteur(texteNormal) {
     const t = texteNormal.replace(/\b(hey|ok|jarvis|s il te plait|s il vous plait|stp|svp)\b/g, ' ').replace(/\s+/g, ' ').trim()
-      .replace(/^(?:(?:est ce que )?(?:tu peux|peux tu|tu peux tu|pourrais tu|tu pourrais|veux tu|tu veux) |fais |fait )+/, '');
+      .replace(/^(?:(?:est ce que )?(?:tu peux|peux tu|tu peux tu|pourrais tu|tu pourrais|veux tu|tu veux) |fais |fait )+/, '')
+      .replace(/ (?:a peu pres|environ|a peu pres la)$/, ''); // « retourne vers deux minutes à peu près »
     const video = commandeDeVideo(t);
     if (video) return video;
     if (dit(PRECEDENTE, t)) return 'precedente';

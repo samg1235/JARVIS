@@ -12,6 +12,7 @@ const $ = (id) => document.getElementById(id);
 // reflexion : Codex réfléchit
 // parle     : Jarvis répond à voix haute
 let etat = 'off';
+let derniereActivite = Date.now(); // dernière conversation ou dernier toucher de l'écran (la mise à jour attend qu'il soit tranquille)
 // Micro coupé pendant une conversation : Jarvis continue de réfléchir et de répondre, mais n'écoute plus
 // (on peut se parler entre nous sans qu'il le prenne pour une demande). Se rallume en fin de conversation.
 let microCoupe = false;
@@ -42,6 +43,7 @@ const EN_CONVERSATION = ['ecoute', 'reflexion', 'parle'];
 function changerEtat(nouvel, principal, sous) {
   if (nouvel !== etat) journal('etat', { de: etat, a: nouvel });
   etat = nouvel;
+  if (EN_CONVERSATION.includes(nouvel)) derniereActivite = Date.now();
   if (microCoupe && !EN_CONVERSATION.includes(nouvel)) { microCoupe = false; appliquerMicro(); } // conversation finie
   document.body.className = document.body.className.replace(/\betat-\S+/g, '').trim() + ' etat-' + nouvel;
   document.body.classList.toggle('micro-coupe', microCoupe);
@@ -139,10 +141,10 @@ function trouverPhrase(texte, phrase, seuil = 0.72, avantMax = Infinity) {
 // « Hey Jarvis », « Hé Jarvis », ou juste « Jarvis » (tolère « jarvisse », « djarvis »…). null si absent, sinon la suite.
 const MOTS_APPEL = new Set(['hey', 'he', 'eh', 'hi', 'hello', 'ok', 'okay', 'allo', 'bonjour', 'bonsoir', 'salut', 'yo',
   'bon', 'ben', 'bien', 'la', 'dis', 'coudonc', 'alors', 'pis', 'euh', 'heu', 'hum']);
-// enVeille : ce qui précède le nom est souvent la vidéo ou une jasette dans la pièce. On garde « Ferme la musique, Jarvis »,
-// pas « C'est cool là, si tu étais capable dans l'agenda, Hey Jarvis ».
-function trouverReveil(texte, enVeille = false) {
-  const avantMax = enVeille ? 4 : Infinity;
+// couperAvant (en veille, ou juste réveillé) : ce qui précède le nom est souvent la vidéo ou une jasette dans la pièce.
+// On garde « Ferme la musique, Jarvis », pas « C'est cool là, si tu étais capable dans l'agenda, Hey Jarvis ».
+function trouverReveil(texte, couperAvant = false) {
+  const avantMax = couperAvant ? 4 : Infinity;
   let r = trouverPhrase(texte, cfg.phraseReveil, 0.72, avantMax);
   if (r === null) r = trouverPhrase(texte, 'jarvis', 0.78, avantMax);
   if (r === null) return null;
@@ -438,6 +440,9 @@ const continu = {
   dernierEnvoi: 0,
   nbApercus: 0,
   calculMs: 1200,        // temps d'une transcription sur cet ordi (s'ajuste tout seul)
+  echReveil: 0,          // en veille pendant la musique : où était la phrase au dernier aperçu de réveil
+  reveilEnCours: false,  // un aperçu de réveil se calcule
+  coupee: false,         // réveillé au milieu de la phrase : le début (la musique) a été enlevé
 };
 const SEUIL_VOIX = 0.35; // comme le seuil de fin de Silero : sous ce seuil, c'est du silence
 
@@ -452,12 +457,15 @@ function debutPhraseContinu() {
   continu.resultat = null;
   continu.nbApercus = 0;
   continu.dernierEnvoi = performance.now();
+  continu.echReveil = 0;
+  continu.coupee = false;
 }
 function abandonPhraseContinu() {
   continu.actif = false;
   continu.numero++;
   continu.trames = [];
   continu.resultat = null;
+  continu.coupee = false;
 }
 
 function tramePourContinu(probs, trame) {
@@ -477,6 +485,8 @@ function tramePourContinu(probs, trame) {
     if (etat === 'ecoute' || etat === 'reflexion') silenceJusqua = Math.max(silenceJusqua, performance.now() + 900);
   } else continu.silenceMs += copie.length / 16;
 
+  if (etat === 'veille' && cfg.reveilVocal && musiqueActive()) { apercuReveil(); return; }
+
   // Un aperçu à chaque petite pause, quand la conversation écoute (pas en veille, pas pendant que Jarvis parle).
   // Pas d'aperçus réguliers pendant qu'il parle : mesuré, ils occupaient Whisper juste au moment où il finissait
   // sa phrase, et la phrase finale attendait derrière (plus lent qu'avant).
@@ -489,10 +499,7 @@ function tramePourContinu(probs, trame) {
 function lancerApercu(enPause) {
   const numero = continu.numero;
   const voix = continu.derniereVoix;
-  const n = continu.ech;
-  const son = new Float32Array(n);
-  let o = 0;
-  for (const t of continu.trames) { son.set(t, o); o += t.length; }
+  const son = sonDeLaPhrase();
   continu.dernierEnvoi = performance.now();
   continu.nbApercus++;
   const debut = performance.now();
@@ -514,8 +521,48 @@ function lancerApercu(enPause) {
   continu.enCours = { promesse, numero, voix };
 }
 
+// En veille pendant la musique ou une vidéo : il n'y a presque jamais de pause, alors la transcription attendait
+// la fin de 5 à 8 secondes de son avant de voir « Hey Jarvis ». On transcrit les 2,5 dernières secondes au fur
+// et à mesure (une à la fois) : dès que « Jarvis » y est, il se réveille, et la phrase repart de cette fenêtre-là.
+const FENETRE_REVEIL = 16000 * 2.5;
+function apercuReveil() {
+  if (continu.reveilEnCours || continu.ech < 16000 || continu.ech - continu.echReveil < 16000 * 0.8) return;
+  const numero = continu.numero;
+  const depuis = Math.max(0, continu.ech - FENETRE_REVEIL);
+  continu.echReveil = continu.ech;
+  continu.reveilEnCours = true;
+  fetch('/api/transcrire?partiel=1', { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: versWav([sonDeLaPhrase(depuis)]) })
+    .then((x) => x.json())
+    .catch(() => ({ ok: false }))
+    .then((r) => {
+      continu.reveilEnCours = false;
+      if (numero !== continu.numero || etat !== 'veille' || !r.ok || !r.texte || trouverReveil(r.texte) === null) return;
+      journal('reveil', { par: 'apercu', texte: r.texte });
+      // Le son d'avant la fenêtre, c'est la musique : la phrase finale commence à la fenêtre
+      let pos = 0;
+      continu.trames = continu.trames.filter((t) => { pos += t.length; return pos > depuis; });
+      const enleve = continu.ech - continu.trames.reduce((n, t) => n + t.length, 0);
+      continu.ech -= enleve;
+      continu.derniereVoix = Math.max(0, continu.derniereVoix - enleve);
+      continu.resultat = null;
+      continu.coupee = true;
+      ouvrirConversation();
+    });
+}
+function sonDeLaPhrase(depuis = 0) {
+  const son = new Float32Array(continu.ech - depuis);
+  let pos = 0, o = 0;
+  for (const t of continu.trames) {
+    const a = Math.max(0, depuis - pos);
+    if (a < t.length) { son.set(t.subarray(a), o); o += t.length - a; }
+    pos += t.length;
+  }
+  return son;
+}
+
 // Fin de la phrase (Silero) : on réutilise l'aperçu s'il couvre déjà tout ce qu'il a dit
 function finPhraseContinu(audio) {
+  if (continu.coupee) audio = sonDeLaPhrase(); // réveillé au milieu : seulement depuis « Hey Jarvis »
   const numero = continu.numero;
   const voix = continu.derniereVoix;
   const res = continu.resultat;
@@ -574,6 +621,9 @@ let recoDoitTourner = false;
 let tamponFinal = '';
 let minuterieEnvoi = null;
 let minuterieFermeture = null;
+const SUITE_SEC = 12;         // après une réponse, le temps qu'il attend une suite avant de retourner en veille
+let attendSuite = false;     // Jarvis vient de répondre : ce qu'on dit maintenant est une suite, pas un nouvel appel
+let minuterieOubli = null;   // en veille, oublie la conversation après le délai « Fermer après »
 let reveilVisuel = false;
 
 function creerReco() {
@@ -763,8 +813,8 @@ function traiterParole(final, interim) {
   }
 
   if (etat === 'ecoute' && performance.now() - reveilT < 8000) {
-    if (final) { const r = trouverReveil(final); if (r !== null) final = r; }
-    if (interim) { const r = trouverReveil(interim); if (r !== null) interim = r; }
+    if (final) { const r = trouverReveil(final, true); if (r !== null) final = r; }
+    if (interim) { const r = trouverReveil(interim, true); if (r !== null) interim = r; }
   }
   const t = final || interim;
   if (!t) return;
@@ -895,10 +945,31 @@ function relancerFermetureAuto() {
   // Une vidéo attend en pause qu'on parle : s'il ne dit rien, elle repart vite (fausse alerte de « Hey Jarvis »)
   let videoEnPause = false;
   try { videoEnPause = lecteur.mode === 'grand' && lecteur.pauseParJarvis; } catch {} // lecteur est déclaré plus bas
-  const delai = microCoupe ? Math.max(s, 600) : videoEnPause ? Math.min(s, 10) : s;
+  // Après une réponse, il attend une suite quelques secondes seulement (sinon la jasette dans la pièce devient
+  // une question), puis il se remet à attendre « Hey Jarvis » sans oublier la conversation.
+  const pause = attendSuite && !microCoupe;
+  const delai = microCoupe ? Math.max(s, 600) : videoEnPause ? Math.min(s, 10) : pause ? Math.min(s, SUITE_SEC) : s;
   if (s > 0 && etat === 'ecoute') {
-    minuterieFermeture = setTimeout(() => { if (etat === 'ecoute') fermerConversation(`${delai} s sans parler${microCoupe ? ' (micro coupé)' : ''}`); }, delai * 1000);
+    minuterieFermeture = setTimeout(function fin() {
+      if (etat !== 'ecoute') return;
+      // Il est en train de parler (la transcription n'est pas encore arrivée) : on ne lui coupe pas la parole
+      if (continu.actif || vadSeuil.parle || transcriptionsEnAttente > 0) { minuterieFermeture = setTimeout(fin, 2000); return; }
+      if (pause) mettreEnVeille(`${delai} s sans suite`);
+      else fermerConversation(`${delai} s sans parler${microCoupe ? ' (micro coupé)' : ''}`);
+    }, delai * 1000);
   }
+}
+
+// Jarvis attend « Hey Jarvis » en gardant la conversation (une question de suite marche encore).
+// Elle est oubliée après le délai « Fermer après » des réglages, comme si elle avait été fermée.
+function mettreEnVeille(raison) {
+  journal('veille', { raison });
+  clearTimeout(minuterieFermeture);
+  carillon(false);
+  changerEtat('veille');
+  clearTimeout(minuterieOubli);
+  const s = Number(cfg.fermetureAutoSec) || 0;
+  if (s > 0) minuterieOubli = setTimeout(() => { if (etat === 'veille') fermerConversation(`${s} s en veille`); }, s * 1000);
 }
 
 // ---------------------------------------------------------------
@@ -910,6 +981,8 @@ let controleur = null;       // pour annuler la demande en cours
 
 function ouvrirConversation() {
   reveilT = performance.now();
+  attendSuite = false;
+  clearTimeout(minuterieOubli);
   carillon(true);
   orbe.flash = 1;
   $('ligneLui').classList.remove('visible');
@@ -918,7 +991,8 @@ function ouvrirConversation() {
   relancerFermetureAuto();
 }
 
-function passerEnEcoute() {
+function passerEnEcoute(apresReponse = false) {
+  attendSuite = apresReponse;
   changerEtat('ecoute');
   relancerFermetureAuto();
 }
@@ -977,10 +1051,8 @@ function faireCommandeMusique(c, texte) {
   afficherLui(texte);
   if (c === 'arreter') arreterLecteur();
   else commandeLecteur(c);
-  carillon(false);
-  clearTimeout(minuterieFermeture);
   // Jarvis retourne attendre « Hey Jarvis » (la musique, elle, continue sauf si on l'a arrêtée)
-  changerEtat('veille');
+  mettreEnVeille('commande de musique');
 }
 
 async function poserQuestion(texte, { anticipee = false } = {}) {
@@ -1003,6 +1075,9 @@ async function poserQuestion(texte, { anticipee = false } = {}) {
 
   let dit = '';
   fermerApres = false;
+  pasPourMoi = false;
+  // Une suite dite sans « Jarvis » : le cerveau peut juger que ce n'était pas pour lui (on se parlait entre nous)
+  const suite = attendSuite && trouverReveil(texte) === null;
   const traiterEvenement = (ev) => {
     if (maQuestion !== idQuestion) return;
     if (ev.type === 'attente') {
@@ -1011,6 +1086,7 @@ async function poserQuestion(texte, { anticipee = false } = {}) {
     } else if (ev.type === 'outil') {
       montrerActivite(ev);
     } else if (ev.type === 'action') {
+      if (ev.genre === 'pas-pour-moi') { pasPourMoi = true; journal('pas-pour-moi', { texte }); return; }
       executerAction(ev);
       if (ev.genre === 'youtube' && (ev.liste || []).length) fermerApres = true;
     } else if (ev.type === 'phrase') {
@@ -1042,7 +1118,7 @@ async function poserQuestion(texte, { anticipee = false } = {}) {
     const rep = await fetch('/api/demander', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       // musique : ce qui joue dans Jarvis, pour « c'est quoi qui joue ? ». app : ce qui est ouvert à l'écran.
-      body: JSON.stringify({ texte, minuteurs: minuteurs.filter((m) => !m.sonne), musique: titreEnCours(), app: etatApp() }), signal: controleur.signal
+      body: JSON.stringify({ texte, minuteurs: minuteurs.filter((m) => !m.sonne), musique: titreEnCours(), app: etatApp(), suite }), signal: controleur.signal
     });
     const lecteur = rep.body.getReader();
     const dec = new TextDecoder();
@@ -1069,14 +1145,9 @@ async function poserQuestion(texte, { anticipee = false } = {}) {
   if (maQuestion !== idQuestion || !(etat === 'parle' || etat === 'reflexion')) return;
   // La musique joue : on ferme la conversation pour ne pas transcrire les paroles des chansons.
   // Une vidéo mise en pause pendant qu'on parlait : elle repart.
-  if (fermerApres || lecteur.pauseParJarvis) {
-    // Jarvis se met en pause sans oublier la conversation (le bouton la reprend)
-    journal('veille', { raison: 'musique lancée' });
-    clearTimeout(minuterieFermeture);
-    carillon(false);
-    changerEtat('veille');
-  }
-  else passerEnEcoute();
+  if (fermerApres || lecteur.pauseParJarvis) mettreEnVeille('musique lancée'); // le bouton reprend la conversation
+  else if (pasPourMoi) mettreEnVeille('pas pour lui');
+  else passerEnEcoute(true);
 }
 
 // Ce que le gros modèle fait pendant qu'il travaille : recherche, sites consultés, canvas
@@ -1340,6 +1411,7 @@ speechSynthesis.onvoiceschanged = () => { if (cfg) { choisirVoix(); remplirVoix(
 // Musique et vidéos (YouTube) — le son baisse quand on parle à Jarvis
 // ---------------------------------------------------------------
 let fermerApres = false;
+let pasPourMoi = false; // le cerveau a jugé que la phrase ne lui était pas adressée : il ne dit rien et retourne en veille
 // mode : 'mini' pour la musique, qui enchaîne les tounes ; 'grand' pour une vidéo, qui s'arrête à la fin.
 // historique : les tounes jouées, pour « celle d'avant ». tour : celles déjà jouées depuis le début du tour (aléatoire).
 // ratees : les vidéos que YouTube refuse de jouer dans Jarvis.
@@ -2337,3 +2409,32 @@ $('ligneBob').addEventListener('scroll', majDebordeReponse, { passive: true });
 addEventListener('resize', majDebordeReponse);
 // Question longue : coupée à 2 lignes, un clic l'affiche au complet.
 $('ligneLui').addEventListener('click', () => $('ligneLui').classList.toggle('ouverte'));
+
+// ---------------------------------------------------------------
+// Nouvelle version de Jarvis pendant qu'il roule : quand il est tranquille depuis 10 minutes (en veille, rien qui joue,
+// aucun minuteur qui sonne bientôt, personne qui touche l'écran), le serveur s'arrête, se met à jour et repart.
+// La page se recharge alors toute seule avec la nouvelle version.
+// ---------------------------------------------------------------
+['pointerdown', 'keydown'].forEach((t) => addEventListener(t, () => { derniereActivite = Date.now(); }, true));
+let versionPage = null;
+let majDepuis = 0; // moment où l'installation a été demandée (0 : aucune)
+function jarvisTranquille() {
+  return ['veille', 'off', 'muet'].includes(etat) && !musiqueActive() && Date.now() - derniereActivite > 10 * 60000
+    && !minuteurs.some((m) => m.sonne || m.fin - Date.now() < 5 * 60000);
+}
+async function verifierVersion() {
+  if (window.jarvisRetire) return;
+  const m = await fetch('/api/mise-a-jour').then((r) => r.json()).catch(() => null);
+  if (majDepuis && Date.now() - majDepuis > 15 * 60000) majDepuis = 0; // jamais revenu : on réessaiera plus tard
+  if (m && versionPage === null) versionPage = m.version;
+  if (m && m.version !== versionPage) { // le serveur roule déjà la nouvelle version
+    if (majDepuis || jarvisTranquille()) { journal('maj.rechargement', { de: versionPage, a: m.version }); location.reload(); }
+  } else if (m && m.disponible && !majDepuis && jarvisTranquille()) {
+    majDepuis = Date.now();
+    journal('maj.debut', { version: versionPage });
+    montrerEntendu('⬇️ Jarvis se met à jour…', true);
+    fetch('/api/mise-a-jour', { method: 'POST' }).catch(() => {});
+  }
+  setTimeout(verifierVersion, majDepuis ? 5000 : 5 * 60000); // pendant la mise à jour : on guette son retour
+}
+verifierVersion();
