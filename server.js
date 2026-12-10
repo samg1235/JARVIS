@@ -19,6 +19,7 @@ const { calculAtelier } = require('./calculs.js');
 const { commandeListe, creerListes, listeDite, enumerer, resumeListes, listeEnPage, cleListe } = require('./listes.js');
 const { commandeEcole, creerCarnet, resumeCarnet, carnetEnPage, jourEnMots, aLEcole, visitesEnMots, quandDansLaJournee, fois, cle: cleEcole } = require('./ecoles.js');
 const { commandeApp, marqueApp, aideApp, partieEnAvant, PARTIES_IDS } = require(path.join(PUBLIC, 'commandes-app.js'));
+const APP_MD = '# Contrôler l\'app de Jarvis\n\n' + aideApp();
 const CONVERSATIONS = path.join(WS, 'conversations'); // chaque conversation, en entier
 const MEMOIRE = path.join(WS, 'MEMOIRE.md');         // l'essentiel, que Jarvis a toujours en tête
 const SOUVENIRS = path.join(WS, 'souvenirs');        // une fiche par projet ou sujet (les détails)
@@ -113,7 +114,7 @@ const DEFAULT_CONFIG = {
   fermetureAutoSec: 120,    // ferme la conversation après ce silence (0 = jamais)
   dossiers: [],             // dossiers que Jarvis peut consulter (chemins complets)
   modele: '',               // gros modèle ChatGPT (vide = modèle par défaut de Codex)
-  modeleChatgptRapide: 'gpt-5.4-mini', // petit modèle ChatGPT pour les questions simples (beaucoup moins de crédits)
+  modeleChatgptRapide: '',  // petit modèle ChatGPT pour les questions simples ; vide = choisi tout seul (voir choisirPetitModele)
   reflexion: 'low',         // réflexion de Codex pour le gros modèle
   ville: '',                // ville pour la météo et les nouvelles locales (vide = Québec)
   chatgptChaud: true,       // ChatGPT reste ouvert entre les questions (plus rapide) ; false = ancienne méthode
@@ -1558,6 +1559,8 @@ function promptComplet(texte, cfg, infosDuMoment = '') {
   l.push('', `${cfg.nom || 'Il'} dit maintenant (transcrit par micro, peut contenir des erreurs) : ${texte}`);
   return l.join('\n');
 }
+// ChatGPT lit seulement AGENTS.md : il n'a pas APP.md comme Claude (bob/CLAUDE.md l'inclut), alors on le lui donne ici
+const promptChatgpt = (texte, cfg, infos) => APP_MD + '\n\n' + promptComplet(texte, cfg, infos);
 
 // Lance un programme ; s'arrête si la demande est annulée
 function lancer(commande, args, entree, demande, surSortie, delaiMs = 180000) {
@@ -1651,6 +1654,18 @@ async function grosClaude(texte, demande, surTexte, surOutil = () => {}) {
 }
 
 let miniIndisponible = false; // le petit modèle a été refusé : on n'insiste plus
+// Petit modèle ChatGPT (questions simples) : celui des réglages s'il existe encore, sinon le plus récent « luna »,
+// le modèle rapide et pas cher d'OpenAI. Les noms changent : « gpt-5.4-mini » a disparu, et toutes les questions
+// passaient alors par le gros modèle (mesuré : réponse finie en 1 à 2 s avec luna, 5 à 8 s avec le gros).
+let modelePetitChatgpt = '';
+function choisirPetitModele(modeles, voulu) {
+  const id = (m) => m.id || m.model || '';
+  if (voulu && modeles.some((m) => id(m) === voulu)) return voulu;
+  const visibles = modeles.filter((m) => !m.hidden); // la liste va du plus récent au plus vieux
+  const rapide = visibles.find((m) => /luna/i.test(id(m))) || visibles.find((m) => /easier|simple|affordable/i.test(m.description || ''));
+  return rapide ? id(rapide) : '';
+}
+const petitModele = (cfg) => modelePetitChatgpt || cfg.modeleChatgptRapide || '';
 
 // Auto-réparation : si Codex refuse un réglage (version différente, Windows…), on essaie
 // des réglages de plus en plus simples et on garde le premier qui marche pour les fois suivantes.
@@ -1680,7 +1695,7 @@ function argsCodex(profil, cfg, sortie, effort, petit) {
   if (!profil.sansEffort) args.push('-c', `model_reasoning_effort="${effort}"`);
   if (!petit && !profil.sansWeb) args.push('-c', 'web_search="live"');
   if (IS_WIN && !plein && !profil.sansBacWindows) args.push('-c', 'windows.sandbox="unelevated"'); // bac à sable sans droits admin
-  const modele = petit ? cfg.modeleChatgptRapide : cfg.modele;
+  const modele = petit ? petitModele(cfg) : cfg.modele;
   if (modele) args.push('-m', modele);
   args.push('-');
   return args;
@@ -1718,7 +1733,7 @@ async function grosCodex(texte, demande, surTexte, effortForce, surOutil = () =>
     if (petit && miniIndisponible) petit = false;
     const sortie = path.join('.bob', `reponse-${Date.now()}.txt`); // relatif au dossier de travail
     const args = argsCodex(PROFILS_CODEX[p], cfg, sortie, effort, petit);
-    const prompt = (petit ? consignePetit : '') + promptComplet(texte, cfg, demande.infos);
+    const prompt = (petit ? consignePetit : '') + promptChatgpt(texte, cfg, demande.infos);
     tampon = '';
     const r = await lancer('codex', args, prompt, demande, lire);
     if (r.absent) { codexDispo = false; return { ok: false, erreur: 'codex-absent' }; }
@@ -1779,6 +1794,10 @@ class CodexChaud {
         .then((r) => {
           if (!r || r.error) { this.enPanne = true; return ok(false); }
           this.envoyer({ method: 'initialized', params: {} });
+          this.modeles = this.appel('model/list', { limit: 100, includeHidden: true }, 10000).then((l) => {
+            modelePetitChatgpt = choisirPetitModele((l && l.result && l.result.data) || [], lireConfig().modeleChatgptRapide);
+            journal('chatgpt.petit', { modele: modelePetitChatgpt || 'aucun' });
+          });
           this.pret = true; ok(true);
           this.lireLimites();
         });
@@ -1871,11 +1890,11 @@ class CodexChaud {
     const fil = this.fil;
     // 1re question du fil : tout le contexte (mémoire, conversation). Ensuite : juste le nouveau.
     // Les infos du moment (ce qui joue, l'écran, une phrase dite juste après sa réponse) : comme pour Claude
-    let entree = fil.tours === 0 ? promptComplet(texte, cfg, demande.infos)
+    let entree = fil.tours === 0 ? promptChatgpt(texte, cfg, demande.infos)
       : [contexteMaintenant(cfg), etatMinuteurs(), demande.infos, `${cfg.nom || 'Il'} dit maintenant (transcrit par micro, peut contenir des erreurs) : ${texte}`].filter(Boolean).join('\n');
     if (petit) entree = 'Pour CETTE question, tu es le PETIT modèle de Jarvis (rapide, sans Internet). Si elle a besoin d\'Internet (nouvelles, météo, prix, horaires), ' +
       'du canvas, de fichiers, d\'un plan ou d\'un long travail, réponds SEULEMENT [GROS] et rien d\'autre. Sinon réponds toi-même.\n\n' + entree;
-    const modele = petit ? cfg.modeleChatgptRapide : (cfg.modele || this.modeleDefaut);
+    const modele = petit ? petitModele(cfg) : (cfg.modele || this.modeleDefaut);
 
     return new Promise(async (resolve) => {
       let texteFinal = '', parle = '', tourId = null, fini = false, decision = petit ? '?' : 'direct';
@@ -2358,7 +2377,8 @@ async function traiterDemande(texte, demande, emettre) {
     const surTexte = (t) => { if (t && t.trim()) aParle = true; decoupe.ajouter(t); };
     const surOutil = (o) => emettre({ type: 'outil', ...o });
     let r = null;
-    let petit = c === 'chatgpt' && effortCodex === 'minimal' && cfg.modeleChatgptRapide && !miniIndisponible;
+    if (c === 'chatgpt' && codexChaud.modeles) await codexChaud.modeles; // juste après le démarrage : la liste arrive
+    let petit = c === 'chatgpt' && effortCodex === 'minimal' && !!petitModele(cfg) && !miniIndisponible;
 
     // ChatGPT gardé chaud (réponse mot à mot) ; l'ancienne méthode reste en secours
     if (c === 'chatgpt' && cfg.chatgptChaud !== false && !codexChaud.enPanne) {
@@ -3010,7 +3030,7 @@ serveur.listen(PORT, '127.0.0.1', async () => {
   demarrerTTS();
   demarrerSTT();
   // Le gros cerveau apprend l'app par bob/CLAUDE.md (@APP.md), refait ici à partir de commandes-app.js
-  try { fs.writeFileSync(path.join(WS, 'APP.md'), '# Contrôler l\'app de Jarvis\n\n' + aideApp() + '\n', 'utf8'); }
+  try { fs.writeFileSync(path.join(WS, 'APP.md'), APP_MD + '\n', 'utf8'); }
   catch (e) { console.log('  ⚠ APP.md pas écrit :', e.message); }
   // Prêts d'avance : la liste des programmes (« ouvre Spotify ») et la météo et les nouvelles
   if (IS_WIN) listeApplis();

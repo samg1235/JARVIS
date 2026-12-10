@@ -115,6 +115,7 @@ Il travaille dans des écoles. Son carnet (où il est allé, jour par jour) est 
 
 - Quand il dit où il est allé travailler : `[ECOLE: noter | AAAA-MM-JJ | l'école | HH:MM-HH:MM | ce qu'il a fait]`. Les heures et ce qu'il a fait, seulement s'il les dit. La date se calcule avec la date du jour.
 - Corriger : `[ECOLE: enlever | AAAA-MM-JJ | l'école]`, puis note la bonne. Le montrer à l'écran : `[ECOLE: montrer]` (ce mois-ci) ou `[ECOLE: montrer | AAAA-MM]`.
+  Ex. aujourd'hui le 9 décembre 2026, « Non, c'était pas Eurêka, c'était Sainte-Marie » → Corrigé : Sainte-Marie aujourd'hui. `[ECOLE: enlever | 2026-12-09 | Eurêka]` `[ECOLE: noter | 2026-12-09 | Sainte-Marie]`
 
 ## Sa voix
 
