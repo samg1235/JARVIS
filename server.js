@@ -193,6 +193,20 @@ function ordreCerveaux(cfg) {
 // =====================================================================
 const limiteAtteinte = { chatgpt: 0, claude: 0 }; // moment où la limite a été vue
 const limiteRecente = (c) => Date.now() - limiteAtteinte[c] < 30 * 60 * 1000;
+// Ce qu'il reste à Claude : il le dit à chaque réponse (rate_limit_event), sur 5 heures et sur la semaine.
+// Même forme que les limites de ChatGPT (account/rateLimits/read), pour que la page les lise pareil.
+let limitesClaude = null;
+function noterLimitesClaude(info) {
+  const f = info && info.unifiedWindows;
+  if (!f) return;
+  const fenetre = (w) => w && { usedPercent: Math.round((Number(w.utilization) || 0) * 100), resetsAt: w.resetsAt };
+  limitesClaude = { primary: fenetre(f.five_hour), secondary: fenetre(f.seven_day) };
+}
+// Le cerveau qui répondra à la prochaine question (même ordre que les essais de repondre)
+function cerveauQuiRepond(cfg) {
+  const ordre = ordreCerveaux(cfg).filter((c) => (c === 'claude' ? claudeDispo : codexDispo) !== false);
+  return ordre.find((c) => !limiteRecente(c)) || ordre[0] || '';
+}
 let historique = [];      // [{ lui, bob }] — la conversation en cours
 let aSynchroniser = [];   // réponses du gros modèle que le cerveau rapide n'a pas vues
 const processusEnCours = new Set();
@@ -1509,6 +1523,7 @@ class ClaudeChaud {
       if (!ligne) continue;
       let ev;
       try { ev = JSON.parse(ligne); } catch { continue; }
+      if (ev.type === 'rate_limit_event') { noterLimitesClaude(ev.rate_limit_info); continue; }
       const tour = this.tours[0];
       if (!tour) continue;
       if (ev.type === 'stream_event' && ev.event && ev.event.type === 'content_block_delta' &&
@@ -1616,6 +1631,7 @@ async function grosClaude(texte, demande, surTexte, surOutil = () => {}) {
       tampon = tampon.slice(i + 1);
       let ev;
       try { ev = JSON.parse(ligne); } catch { continue; }
+      if (ev.type === 'rate_limit_event') noterLimitesClaude(ev.rate_limit_info);
       if (ev.type === 'stream_event' && ev.event) {
         if (ev.event.type === 'message_start') texteTour = '';
         if (ev.event.type === 'content_block_delta' && ev.event.delta && ev.event.delta.type === 'text_delta') {
@@ -2818,9 +2834,11 @@ const serveur = http.createServer(async (req, res) => {
       return envoyerJSON(res, 200, codexChaud.connexion || { enCours: false, ok: false });
     }
 
+    // Ce qu'il reste au cerveau qui répond (la jauge en haut à gauche)
     if (p === '/api/credits' && req.method === 'GET') {
-      const l = codexChaud.pret ? await codexChaud.lireLimites() : null;
-      return envoyerJSON(res, 200, { ok: !!l, limites: l });
+      const cerveau = cerveauQuiRepond(lireConfig());
+      const l = cerveau === 'chatgpt' ? (codexChaud.pret ? await codexChaud.lireLimites() : null) : limitesClaude;
+      return envoyerJSON(res, 200, { ok: !!l, cerveau, limites: l });
     }
 
     // version : celle qui roule (la page se recharge quand elle change) ; disponible : une plus récente attend

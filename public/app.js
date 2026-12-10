@@ -1100,7 +1100,7 @@ async function poserQuestion(texte, { anticipee = false } = {}) {
       if (ev.affichage) majEcran(ev.affichage);
       const r = $('activite').querySelector('.requete');
       if (r && r.textContent.startsWith('✏️')) r.remove(); // le canvas est prêt
-      if (ev.cerveau === 'chatgpt') setTimeout(verifierCredits, 1500);
+      if (ev.cerveau && ev.cerveau !== 'local') setTimeout(verifierCredits, 1500);
       if (ev.cerveau) {
         $('cerveau').textContent = ev.cerveau === 'local' ? `Jarvis · instantané · ${ev.duree} s`
           : `${ev.cerveau === 'claude' ? 'Claude' : 'ChatGPT'} · ${ev.mode === 'rapide' ? 'rapide' : 'complet'} · ${ev.duree} s`;
@@ -2142,8 +2142,6 @@ $('btnReglages').onclick = () => {
   f.elements.voix.value = cfg.voix || '';
   f.elements.reveilVocal.checked = !!cfg.reveilVocal;
   f.elements.dossiers.value = (cfg.dossiers || []).join('\n');
-  $('creditsReglages').textContent = '';
-  verifierCredits().then(() => { if (derniersCredits) $('creditsReglages').textContent = texteCredits(); });
   // N'afficher que ce qui existe sur cet ordi (ex. pas de Claude chez papa)
   fetch('/api/etat').then((x) => x.json()).then((e) => {
     const form = $('formReglages');
@@ -2209,6 +2207,7 @@ $('formReglages').onsubmit = async (e) => {
   $('voile').hidden = true;
   if (cfg.reveilVocal && etat !== 'off') await chargerReveil(); // « Hey Jarvis » activé dans les réglages
   changerEtat(etat); // rafraîchir les textes
+  verifierCredits(); // « Qui répond ? » a peut-être changé
 };
 
 // ---------------------------------------------------------------
@@ -2419,28 +2418,35 @@ $('ligneLui').addEventListener('click', () => $('ligneLui').classList.toggle('ou
 // ---------------------------------------------------------------
 // Crédits ChatGPT : pastille quand il en reste peu (et détail dans les Réglages). Rien quand ChatGPT ne sert pas.
 // ---------------------------------------------------------------
-let derniersCredits = null;
-async function verifierCredits() {
-  try {
-    const r = await (await fetch('/api/credits')).json();
-    if (!r.ok || !r.limites) return;
-    derniersCredits = r.limites;
-    const p = r.limites.primary || {};
-    const s = r.limites.secondary || {};
-    const pire = Math.max(Number(p.usedPercent) || 0, Number(s.usedPercent) || 0);
-    const el = $('creditsAlerte');
-    if (pire >= 75) {
-      const reset = (pire === (Number(p.usedPercent) || 0) ? p : s).resetsAt;
-      const quand = reset ? new Date(reset * 1000).toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' }) : '';
-      el.textContent = pire >= 100 ? `Plus de crédits ChatGPT${quand ? ' jusqu\'à ' + quand : ''}` : `Crédits ChatGPT : ${Math.round(pire)} % utilisés`;
-      el.hidden = false;
-    } else el.hidden = true;
-  } catch {}
+// Jauge en haut à gauche : ce qu'il reste au cerveau qui répond, en mots simples. Pas de pourcentage :
+// « 90 % » se lit aussi bien « il en reste 90 % » que « 90 % est utilisé ». Des deux limites (5 heures et
+// semaine), on montre celle qui bloquera en premier ; l'heure où ça revient, seulement quand il en reste peu.
+const NOMS_CERVEAUX = { chatgpt: 'ChatGPT', claude: 'Claude' };
+function quandCaRevient(secondes) {
+  const d = new Date(secondes * 1000);
+  const h = d.getHours(), m = d.getMinutes();
+  const heure = (h === 0 ? 'minuit' : h === 12 ? 'midi' : `${h} h`) + (m ? ' ' + String(m).padStart(2, '0') : '');
+  const jours = Math.round((new Date(d).setHours(0, 0, 0, 0) - new Date().setHours(0, 0, 0, 0)) / 86400000);
+  if (jours <= 0) return `à ${heure}`;
+  if (jours === 1) return h < 5 ? `cette nuit à ${heure}` : `demain à ${heure}`;
+  return `${d.toLocaleDateString('fr-CA', { weekday: 'long' })} à ${heure}`;
 }
-function texteCredits() {
-  const morceau = (b, nom) => b && b.usedPercent != null ? `${nom} : ${Math.round(b.usedPercent)} % utilisés` +
-    (b.resetsAt ? ` (repart à ${new Date(b.resetsAt * 1000).toLocaleString('fr-CA', { weekday: 'short', hour: '2-digit', minute: '2-digit' })})` : '') : '';
-  return 'Crédits ChatGPT · ' + ([morceau(derniersCredits.primary, '5 heures'), morceau(derniersCredits.secondary, 'semaine')].filter(Boolean).join(' · ') || 'inconnus');
+async function verifierCredits() {
+  const r = await fetch('/api/credits').then((x) => x.json()).catch(() => null);
+  const el = $('reserve');
+  const fenetres = r && r.ok ? [r.limites.primary, r.limites.secondary].filter((f) => f && f.usedPercent != null) : [];
+  if (!fenetres.length) { el.hidden = true; return; } // pas encore connu (Claude le dit à sa première réponse)
+  const pire = fenetres.reduce((a, b) => (b.usedPercent > a.usedPercent ? b : a));
+  const reste = Math.max(0, 100 - pire.usedPercent);
+  const [mots, niveau] = reste >= 60 ? ['il t\'en reste beaucoup', 'plein']
+    : reste >= 35 ? ['il t\'en reste la moitié', 'plein']
+    : reste >= 15 ? ['il t\'en reste un peu', 'bas']
+    : reste > 0 ? ['il t\'en reste presque plus', 'bas'] : ['il t\'en reste plus', 'vide'];
+  $('reserveTexte').textContent = `${NOMS_CERVEAUX[r.cerveau] || 'Jarvis'} : ${mots}`;
+  $('reserveQuand').textContent = reste < 35 && pire.resetsAt ? `Ça revient ${quandCaRevient(pire.resetsAt)}` : '';
+  el.querySelectorAll('.reserve-pile i').forEach((barre, i) => barre.classList.toggle('pleine', i < Math.ceil(reste / 20)));
+  el.dataset.niveau = niveau;
+  el.hidden = false;
 }
 setTimeout(verifierCredits, 8000);
 setInterval(verifierCredits, 5 * 60 * 1000);

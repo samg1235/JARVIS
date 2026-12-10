@@ -61,6 +61,18 @@ body {
 .salut-prochain::before { content: ''; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 12px var(--cyan); }
 .salut-prochain:hover { color: #fff; }
 .salut-prochain[hidden] { display: none; }
+/* Ce qu'il reste au cerveau : une pile qui se vide, et une phrase */
+.reserve { display: flex; align-items: center; gap: 14px; margin-top: 12px; color: var(--texte-doux); font-size: 17px; }
+.reserve[hidden] { display: none; }
+.reserve-pile { position: relative; flex: none; display: flex; gap: 3px; padding: 3px; border: 1.5px solid currentColor; border-radius: 5px; }
+.reserve-pile::after { content: ''; position: absolute; top: 50%; right: -5px; width: 3px; height: 7px; transform: translateY(-50%);
+  border-radius: 0 2px 2px 0; background: currentColor; }
+.reserve-pile i { width: 5px; height: 12px; border-radius: 1.5px; background: rgba(255, 255, 255, .08); transition: background .4s; }
+.reserve-pile i.pleine { background: var(--cyan); box-shadow: 0 0 8px rgba(25, 211, 255, .45); }
+.reserve[data-niveau="bas"], .reserve[data-niveau="vide"] { color: #ffd9a8; }
+.reserve[data-niveau="bas"] .reserve-pile i.pleine { background: #ffb347; box-shadow: 0 0 8px rgba(255, 179, 71, .45); }
+.reserve-quand { display: block; margin-top: 2px; font-size: 15px; opacity: .8; }
+.reserve-quand:empty { display: none; }
 .entete-droite { display: flex; align-items: center; gap: 18px; }
 .horloge { font-size: 28px; font-weight: 500; color: var(--texte-doux); font-variant-numeric: tabular-nums; }
 
@@ -237,6 +249,8 @@ body.canvas-plein .ecran { border-left: 0; }
 body.avec-ecran .horloge { display: none; }
 body.avec-ecran .salut-titre { font-size: clamp(24px, 2.2vw, 36px); white-space: nowrap; }
 body.avec-ecran .salut-date { white-space: nowrap; font-size: 15px; }
+body.avec-ecran .reserve { white-space: nowrap; font-size: 15px; margin-top: 8px; }
+body.avec-ecran .reserve-quand { font-size: 13px; }
 body.avec-ecran .entete { padding-left: 28px; gap: 12px; }
 body.avec-ecran .entete-droite { gap: 10px; }
 body.avec-ecran .entete .icone { width: 40px; height: 40px; }
@@ -281,10 +295,6 @@ body.avec-ecran .lecteur.grand { left: calc((100vw - var(--largeur-canvas)) / 2)
 body.avec-ecran .echange { display: block; margin: 1.6vh auto 1.2vh; }
 body.avec-ecran .ligne-bob { font-size: clamp(19px, 1.6vw, 26px); }
 body.avec-ecran .ligne-lui { font-size: clamp(16px, 1.2vw, 20px); }
-/* Crédits ChatGPT presque épuisés : petite pastille en haut */
-.credits-alerte { position: fixed; top: 22px; left: 50%; transform: translateX(-50%); z-index: 9; padding: 8px 16px; border-radius: 999px;
-  background: rgba(255, 170, 60, .18); border: 1px solid rgba(255, 190, 100, .45); color: #ffd9a8; font-size: 16px; }
-.credits-reglages { font-size: 14px; color: var(--texte-doux); margin-top: 6px; }
 
 /* Case « Mains libres » bien visible en haut des réglages */
 .reglages label.case.interrupteur { font-size: 17px; padding: 14px 16px; border-radius: 14px; background: rgba(90, 140, 255, .12);
@@ -313,7 +323,6 @@ body.avec-ecran .ligne-lui { font-size: clamp(16px, 1.2vw, 20px); }
 body.avec-ecran .minuteurs { left: 16px; right: calc(var(--largeur-canvas, 52vw) + 16px); transform: none; }
 body.avec-ecran .minuteur { font-size: 19px; padding: 7px 8px 7px 14px; }
 body.avec-ecran .minuteur .nom { font-size: 15px; max-width: 9em; }
-.credits-reglages { margin: 2px 0 12px; }
 /* Enregistrer / Annuler toujours visibles, même quand les réglages défilent (Windows à 150 %) */
 form.reglages > .boutons { position: sticky; bottom: 0; z-index: 2; margin: 8px -32px 0; padding: 12px 32px 4px;
   background: #0c1532; border-top: 1px solid var(--verre-bord); flex-wrap: wrap; }
