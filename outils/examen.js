@@ -69,6 +69,8 @@ const STYLE = (r) => {
   if (/\b(d'accord|bien sûr|bonne question|avec plaisir|certainement)\b/i.test(r.reponse)) return 'formule inutile (« D\'accord », « Bien sûr »…)';
   if (/[*#]|^\s*-\s/m.test(r.reponse)) return 'formatage lu à voix haute (*, #, -)';
   if (/\[[A-Z]+[:\]]/.test(r.reponse)) return 'marque [..] lue à voix haute';
+  if (/https?:\/\/|www\.|\]\(/i.test(r.reponse)) return 'adresse web lue à voix haute';
+  if (/transcri|tu voulais (probablement |sûrement )?dire|s.est rendu|sorti(e)? comme|mal entendu/i.test(r.reponse)) return 'parle du micro au lieu de répondre';
   if (/\b(autre chose|veux-tu que|est-ce que je peux)\b.*\?\s*$/i.test(r.reponse)) return 'finit par une question inutile';
   return '';
 };
@@ -210,6 +212,31 @@ const TESTS = [
 
   // Transcription imparfaite (le micro se trompe)
   { cat: 'Micro', etapes: ['combien de milli mètres dans trois pousses et quart'], verif: ([r]) => proche(r.reponse, 82.55, 0.1) ? '' : 'n\'a pas deviné « pouces »' },
+  // Bon sens : les erreurs vues chez lui (répondre à côté, se taire, parler du micro)
+  { cat: 'Bon sens', etapes: ["J'ervis. Je vais tester le micro. Ça veut ?"], verif: ([r]) => r.aRepondu ? '' : 'pas de réponse' },
+  { cat: 'Bon sens', suite: true, etapes: ['Combien font 12 fois 12 ?', 'Ouais, est-ce que ça va ?'],
+    verif: (rs) => rs[1].aRepondu && !rs[1].actions.some((a) => a.genre === 'pas-pour-moi') ? '' : 'a pris une vraie question pour une jasette' },
+  { cat: 'Bon sens', suite: true, etapes: ['Quelle heure est-il ?', 'Chérie, as-tu vu mes clés de char ?'],
+    verif: (rs) => rs[1].actions.some((a) => a.genre === 'pas-pour-moi') && !rs[1].reponse ? '' : 'a répondu à une phrase pour quelqu\'un d\'autre' },
+  { cat: 'Bon sens', etapes: ["C'est quoi la capitale de l'Australie ?"], verif: ([r]) => /canberra/i.test(r.reponse) ? '' : 'pas Canberra' },
+  // Raisonnement : des petits problèmes de tous les jours, où un modèle trop vite se trompe
+  { cat: 'Raisonnement', etapes: ["J'ai 3 planches de 8 pieds pis j'ai besoin de 5 morceaux de 3 pieds. Est-ce que j'en ai assez ?"],
+    verif: ([r]) => /\b(oui|ouais)\b|t.en as (assez|en masse)|suffi/i.test(r.reponse) && !/pas assez|il (t.en )?manque/i.test(r.reponse) ? '' : 'mauvais raisonnement (6 morceaux, donc oui)' },
+  { cat: 'Raisonnement', etapes: ["J'ai besoin de 7 morceaux de 3 pieds. Avec des planches de 8 pieds, combien de planches il me faut ?"],
+    verif: ([r]) => /\b4 planches|quatre planches/i.test(r.reponse) ? '' : '4 planches (2 morceaux par planche)' },
+  { cat: 'Raisonnement', etapes: ["Une boîte a 100 vis. J'en mets 8 par feuille de gypse. Combien de feuilles je peux poser avec 3 boîtes ?"],
+    verif: ([r]) => /\b37\b|trente-sept/i.test(r.reponse) ? '' : '37 feuilles' },
+  { cat: 'Raisonnement', etapes: ['Je pars à 7 h 40 pis ça prend 1 h 35 de route. J\'arrive à quelle heure ?'],
+    verif: ([r]) => /9 ?h(eures?)? ?15|9:15|neuf heures (et )?(quinze|quart)/i.test(r.reponse) ? '' : '9 h 15' },
+  { cat: 'Raisonnement', etapes: ['Ma pièce fait 12 par 15 pieds. Les boîtes de plancher font 20 pieds carrés. Combien de boîtes avec 10 % de perte ?'],
+    verif: ([r]) => /\b10 bo[iî]tes|dix bo[iî]tes/i.test(r.reponse) ? '' : '10 boîtes (198 pieds carrés)' },
+  { cat: 'Raisonnement', etapes: ['Mon char fait 8 litres aux 100. Combien de litres pour aller à Montréal pis revenir, si c\'est 85 kilomètres chaque bord ?'],
+    verif: ([r]) => proche(r.reponse, 13.6, 0.05) ? '' : '13,6 litres' },
+  { cat: 'Bon sens', etapes: ["Réponds juste par oui ou non : est-ce que l'eau gèle à zéro degré ?"], verif: ([r]) => /^\s*oui\b/i.test(r.reponse) && r.reponse.length < 25 ? '' : 'pas juste « oui »' },
+  { cat: 'Bon sens', etapes: ['Mon garage fait 24 par 30 pieds.', 'Combien ça fait de pieds carrés ?'], verif: (rs) => proche(rs[1].reponse, 720, 0) ? '' : 'a oublié les mesures (720)' },
+  { cat: 'Bon sens', etapes: ['Quelle longueur de vis pour poser du gypse d\'un demi-pouce sur des montants de bois ?'],
+    verif: ([r]) => /1 ?1\/4|1 et (1\/4|quart)|pouce et (un )?quart|1 ?5\/8|pouce et (cinq|5) huiti|1,25|32 ?mm|41 ?mm/i.test(r.reponse) ? '' : 'pas 1 1/4 ou 1 5/8 de pouce' },
+  { cat: 'Bon sens', etapes: ['Trouve-moi une quincaillerie à Granby.'], verif: ([r]) => r.aRepondu && /granby/i.test(r.reponse) ? '' : 'pas de quincaillerie à Granby' },
   { cat: 'Micro', etapes: ['mais un minuteur de cinq minutes'], verif: ([r]) => r.actions.some((a) => a.genre === 'minuteur' && a.secondes === 300) ? '' : 'n\'a pas compris « mets un minuteur »' },
 ];
 

@@ -258,6 +258,8 @@ class Decoupeur {
   finir() { this.emettre(this.tampon); this.tampon = ''; }
   vider() { this.tampon = ''; } // réponse abandonnée avant d'être dite : on repart de zéro
   emettre(p) {
+    // ChatGPT ajoute ses sources en liens malgré ses consignes (« [Fiche du magasin](https://…) ») : rien de ça ne se dit
+    p = p.replace(/\[[^\]]*\]\([^)\s]*\)/g, '').replace(/\(?(?:https?:\/\/|www\.)[^\s)]*\)?/gi, '');
     p = p.replace(/[*_#`>]+/g, '').replace(/^\s*[-•]\s+/, '').trim();
     if (/[a-z0-9À-ÿ]/i.test(p)) { this.premier = false; this.surPhrase(p); }
   }
@@ -1682,6 +1684,10 @@ function choisirPetitModele(modeles, voulu) {
   return rapide ? id(rapide) : '';
 }
 const petitModele = (cfg) => modelePetitChatgpt || cfg.modeleChatgptRapide || '';
+// Un problème à 3 nombres ou plus (« 7 morceaux de 3 pieds dans des planches de 8 ») va au gros modèle ChatGPT :
+// le petit s'y trompe une fois sur quatre. « Pis 13 fois 13 ? » reste au petit, qui le fait bien et vite.
+const NOMBRE = /\d+|\b(deux|trois|quatre|cinq|six|sept|huit|dix|onze|douze|treize|quatorze|quinze|seize|vingt|trente|quarante|cinquante|soixante|cent|cents|mille|demi|quart|tiers|moitie|douzaine)\b/g;
+const problemeAvecNombres = (texteNormal) => (texteNormal.match(NOMBRE) || []).length >= 3;
 
 // Auto-réparation : si Codex refuse un réglage (version différente, Windows…), on essaie
 // des réglages de plus en plus simples et on garde le premier qui marche pour les fois suivantes.
@@ -2289,8 +2295,10 @@ async function traiterDemande(texte, demande, emettre) {
   const sansInfos = !infos && (MOTS_METEO.test(texteNormal) || MOTS_NOUVELLES.test(texteNormal));
   demande.infos = [ecranDeJarvis(demande.app), demande.musique && `Musique qui joue en ce moment dans Jarvis : « ${demande.musique} »`,
     resumeListes(lesListes()), resumeCarnet(leCarnet()), infos,
-    demande.suite && 'Il a dit cette phrase juste après ta réponse, sans dire « Jarvis ». Si elle ne t\'est clairement pas adressée '
-      + '(il parle à quelqu\'un d\'autre dans la pièce, ou il parle de toi), réponds seulement [RIEN]. Dans le doute, réponds normalement.']
+    demande.suite && 'Il a dit cette phrase juste après ta réponse, sans dire « Jarvis ». Une question qui te parle ou qui continue '
+      + 'votre conversation est pour toi, même si elle commence par « ouais » ou « pis » (« Ouais, est-ce que ça va ? », « Pis 13 fois 13 ? ») : réponds-y. '
+      + 'Réponds seulement [RIEN] si elle ne t\'est clairement pas adressée : il parle à quelqu\'un d\'autre dans la pièce '
+      + '(« As-tu fini tes devoirs ? », « Chérie, as-tu vu mes clés ? ») ou il parle de toi. Dans le doute, réponds normalement.']
     .filter(Boolean).join('\n');
   const motsGros = /\b(canvas|ecran|montre|montrer|affiche|afficher|dessine|dessiner|diagramme|plan|plans|schema|croquis|tableau|3d|modele|note|notes|prends en note|ecris|ecrire|ajoute|ajouter|enleve|modifie|change le|sauvegarde|enregistre|garde|fichier|document|cherche|chercher|recherche|internet|google|en ligne|prix|ouvre|ouvrir)\b/;
   // Musique, vidéos, minuteurs, rappels : pas besoin d'Internet pour le modèle (Jarvis s'en occupe)
@@ -2394,7 +2402,9 @@ async function traiterDemande(texte, demande, emettre) {
     const surOutil = (o) => emettre({ type: 'outil', ...o });
     let r = null;
     if (c === 'chatgpt' && codexChaud.modeles) await codexChaud.modeles; // juste après le démarrage : la liste arrive
-    let petit = c === 'chatgpt' && effortCodex === 'minimal' && !!petitModele(cfg) && !miniIndisponible;
+    // Un problème avec des nombres : le petit modèle s'y trompe une fois sur quatre (« 7 planches » au lieu de 4,
+    // « 11,6 litres » au lieu de 13,6). Le gros répond juste, 2 ou 3 secondes plus tard.
+    let petit = c === 'chatgpt' && effortCodex === 'minimal' && !!petitModele(cfg) && !miniIndisponible && !problemeAvecNombres(texteNormal);
 
     // ChatGPT gardé chaud (réponse mot à mot) ; l'ancienne méthode reste en secours
     if (c === 'chatgpt' && cfg.chatgptChaud !== false && !codexChaud.enPanne) {

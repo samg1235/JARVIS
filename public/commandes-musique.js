@@ -109,6 +109,8 @@
 
   function commandeDeLecteur(texteNormal) {
     const t = texteNormal.replace(/\b(hey|ok|jarvis|s il te plait|s il vous plait|stp|svp)\b/g, ' ').replace(/\s+/g, ' ').trim()
+      // « J'ai manqué un bout, retourne vers deux minutes » : il dit pourquoi avant de demander
+      .replace(/^j ai (?:manque|rate|pas (?:compris|entendu|vu))(?: (?:un bout|ca|le bout|ce bout la))?(?: (?:pis|alors|fait que|donc))? /, '')
       .replace(/^(?:(?:est ce que )?(?:tu peux|peux tu|tu peux tu|pourrais tu|tu pourrais|veux tu|tu veux) |fais |fait )+/, '')
       .replace(/ (?:a peu pres|environ|a peu pres la)$/, ''); // « retourne vers deux minutes à peu près »
     const video = commandeDeVideo(t);
