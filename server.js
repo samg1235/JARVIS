@@ -2618,7 +2618,30 @@ function demarrerSTT() {
 }
 function redemarrerSTT() {
   if (stt) { try { stt.kill(); } catch {} stt = null; sttPret = false; }
-  setTimeout(demarrerSTT, 300);
+  if (fenetresOuvertes.size) setTimeout(demarrerSTT, 300);
+}
+
+// Whisper garde jusqu'à 3,6 Go de mémoire (le gros modèle sur la carte graphique), et le moteur de Jarvis roule
+// caché dès le démarrage de l'ordi. Whisper se charge donc seulement quand une fenêtre de Jarvis est ouverte,
+// et s'arrête 2 minutes après la dernière fermée (un F5, ou fermer puis rouvrir tout de suite, ne le recharge pas).
+const fenetresOuvertes = new Set();
+let arretWhisper = null;
+function fenetreOuverte(req, res) {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
+  res.write('retry: 3000\n\n'); // le moteur redémarre (mise à jour) : la fenêtre se reconnecte toute seule
+  fenetresOuvertes.add(res);
+  clearTimeout(arretWhisper);
+  if (!stt) demarrerSTT();
+  req.on('close', () => {
+    fenetresOuvertes.delete(res);
+    if (fenetresOuvertes.size) return;
+    arretWhisper = setTimeout(() => {
+      if (fenetresOuvertes.size || !stt) return;
+      try { stt.kill(); } catch {} // le lanceur du .venv emporte le vrai Python avec lui
+      stt = null; sttPret = false;
+      console.log('  Whisper arrêté : aucune fenêtre de Jarvis ouverte (il revient à la prochaine).');
+    }, 2 * 60 * 1000);
+  });
 }
 
 function transcrire(audio) {
@@ -2832,6 +2855,7 @@ const serveur = http.createServer(async (req, res) => {
     }
 
     if (p === '/api/ping') return envoyerJSON(res, 200, { ok: true }); // le lanceur vérifie que le moteur répond
+    if (p === '/api/fenetre') return fenetreOuverte(req, res);
 
     if (p === '/api/compte' && req.method === 'GET') {
       if (!codexDispo) return envoyerJSON(res, 200, { ok: false });
@@ -3055,8 +3079,7 @@ serveur.listen(PORT, '127.0.0.1', async () => {
   if (claudeDispo && cfg.cerveau !== 'chatgpt' && cfg.modeVitesse !== 'complet') rapide.demarrer();
   if (codexDispo && cfg.cerveau !== 'claude' && cfg.chatgptChaud !== false) codexChaud.demarrer(); // ChatGPT prêt d'avance
   rangerConversationInterrompue();
-  demarrerTTS();
-  demarrerSTT();
+  demarrerTTS(); // Whisper, lui, attend qu'une fenêtre de Jarvis s'ouvre (fenetreOuverte)
   // Le gros cerveau apprend l'app par bob/CLAUDE.md (@APP.md), refait ici à partir de commandes-app.js
   try { fs.writeFileSync(path.join(WS, 'APP.md'), APP_MD + '\n', 'utf8'); }
   catch (e) { console.log('  ⚠ APP.md pas écrit :', e.message); }

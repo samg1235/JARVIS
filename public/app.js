@@ -2341,6 +2341,7 @@ function boucle(tms) {
   }
   changerEtat('off');
   requestAnimationFrame(boucle);
+  new EventSource('/api/fenetre'); // tant que cette fenêtre est ouverte, le moteur garde Whisper chargé
   try {
     const e = await (await fetch('/api/etat')).json();
     voixLocaleDispo = !!e.voixLocale;
